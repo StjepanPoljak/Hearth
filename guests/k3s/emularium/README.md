@@ -7,20 +7,21 @@ directory serves it from the k3s node in Hearth, in two ways:
 - **Fixed boards** (`Dockerfile`, `emularium.yaml`): three Tetris boards,
   one per pod, each on its own NodePort for a VNC viewer.
 - **Sessions** (`session/`, `hub/`): each user gets their own board in
-  the browser. They draw its schematic in Emularium's editor, upload
+  the browser, in a podman pod that the hub starts on one of its hosts
+  (or, one by hand, in k3s with `session/session.yaml`). They draw its schematic in Emularium's editor, upload
   firmware for its PIC, run it and play it, then download what they made.
 
-Neither has accounts or passwords: anyone who reaches the node can use
+Neither has accounts or passwords: anyone who reaches the hosts can use
 them. They are for a trusted network, such as Hearth's host-only tap.
 
 ## Sessions
 
 ```
- browser ── :30999 ──► hub (hub/hub.py)                one Deployment
-    │                   creates and ends session pods and their Services
-    │                   through the Kubernetes API (its own ServiceAccount)
+ browser ── :30999 ──► hub (hub/hub.py)                a plain process
+    │                   creates and ends session pods with podman, on this
+    │                   machine or over podman's ssh connections
     │
-    └──── :3xxxx ─────► session pod (session/session.yaml, made by the hub)
+    └──── :31xxx ─────► session pod on one host (as session/session.yaml)
                          front.py      the pod's only port: the page, uploads,
                                        Run and Stop, the debugger, templates,
                                        download; passes the rest through to
@@ -32,7 +33,7 @@ them. They are for a trusted network, such as Hearth's host-only tap.
                                        ended by Stop
                          websockify    127.0.0.1:6080, VNC over a WebSocket
                                        for noVNC in the page
-                         /work         a scratch volume they share: the
+                         /work         a tmpfs volume they share: the
                                        board, its layout, its parts' files
                                        (firmware.hex) and breakpoints
 ```
@@ -45,8 +46,8 @@ the root and the session's own pages are under `/session/`.
 
 A user's day with it:
 
-1. `http://192.168.100.2:30999/`, "New session" from a template (Tetris,
-   or the SPI RAM test). The session is ready in about 3 s, and the hub
+1. `http://HUB:30999/`, "New session" from a template (Tetris,
+   or the SPI RAM test). The session is ready in seconds, and the hub
    opens it.
 2. The session's page: the schematic editor on the left; the board's
    display (noVNC's client, in the page), the debugger and Emularium's
@@ -73,10 +74,12 @@ A user's day with it:
    zip. Ending the session, from the hub, deletes it all.
 
 The hub ends sessions no page has used for 30 minutes (`IDLE_MINUTES`), or
-older than 8 hours (`MAX_HOURS`), and runs at most 4 at once
-(`MAX_SESSIONS`): each takes about 0.35 of a core for its emulated PIC,
-and the node has 2. It ends only pods and Services labelled as its
-sessions, though its Role would let it delete any in the namespace.
+older than 8 hours (`MAX_HOURS`), and runs at most 4 on each host
+(`MAX_SESSIONS`): each takes about 0.35 of a core for its emulated PIC. A
+new session goes to the host with the fewest, on the first free port of
+31000-31099 there (`PORTS`). The hub keeps no state of its own: a
+session's port and start time are labels on its pod, so a restarted hub
+finds its sessions again. It ends only pods labelled as its sessions.
 
 ## Building
 
@@ -88,14 +91,22 @@ repository root, with an Emularium checkout in `~/Projects/Emularium`:
 ```sh
 rm -rf build/emularium-session && mkdir -p build/emularium-session/src
 git -C ~/Projects/Emularium archive HEAD | tar -x -C build/emularium-session/src
-cp -r guests/k3s/emularium/session guests/k3s/emularium/hub build/emularium-session/
+cp -r guests/k3s/emularium/session build/emularium-session/
 docker build -t emularium-session:1 -f guests/k3s/emularium/session/Dockerfile build/emularium-session
 ```
 
 (`DOCKER_BUILDKIT=0` without buildx; `emularium:1`, for the fixed boards,
-as `Dockerfile` here says.) The node has no registry to pull from, so the
-images go into the k3s image with nginx, which `guests/k3s/Dockerfile`
-then builds as usual:
+as `Dockerfile` here says; `podman build` works the same.) There is no
+registry to pull from, so for the hub the session image goes into podman
+on each host:
+
+```sh
+docker save emularium-session:1 | podman load                  # this machine
+docker save emularium-session:1 | ssh pi@pi1 podman load       # another
+```
+
+For k3s, the images go into the k3s image with nginx, which
+`guests/k3s/Dockerfile` then builds as usual:
 
 ```sh
 docker save nginx:1.30.6-alpine emularium:1 emularium-session:1 \
@@ -108,16 +119,34 @@ appears there while it runs (Alpine's k3s has no `k3s ctr`).
 
 ## Running
 
-With the k3s image built as above, e.g. into `build/k3s-emularium.img`:
+The hub needs python3 and podman, rootless is fine. On this machine alone:
+
+```sh
+python3 guests/k3s/emularium/hub/hub.py
+```
+
+and `http://localhost:30999/` in a browser. With other hosts, each with
+podman's socket on (`systemctl --user enable --now podman.socket`, or
+`podman system service` under OpenRC) and ssh from the hub's user:
+
+```sh
+podman system connection add pi1 ssh://pi@pi1/run/user/1000/podman/podman.sock
+HOSTS="local pi1" python3 guests/k3s/emularium/hub/hub.py
+```
+
+`MAX_SESSIONS`, `IDLE_MINUTES`, `MAX_HOURS`, `PORTS`, `PORT` (the hub's,
+30999) and `SESSION_IMAGE` are taken from the environment.
+
+The fixed boards, or one session by hand, run in k3s. With the k3s image
+built as above, e.g. into `build/k3s-emularium.img`:
 
 ```sh
 target/release/hearth --kernel build/linux/vmlinux --disk build/k3s-emularium.img,overlay \
     --cpus 2 --memory 2G --tap tap0 --balloon
 ```
 
-then, in the guest, `kubectl apply -f -` with `hub/hub.yaml` (or
-`session/session.yaml` for one session on port 31000, or `emularium.yaml`
-for the fixed boards), and `http://192.168.100.2:30999/` in a browser.
+then, in the guest, `kubectl apply -f -` with `session/session.yaml` for
+one session on port 31000, or `emularium.yaml` for the fixed boards.
 
 ## Tests
 
@@ -134,12 +163,16 @@ stopped, with its error; templates and download work. It reads the
 board's display and presses its keys over noVNC's WebSocket
 (`test/wsvnc.py`).
 
-`test/hub-test.py http://192.168.100.2:30999 EMULARIUM_DIR` tests the hub,
-and runs `session-test.py` on a session it creates: sessions are ready in
-about 3 s, a fifth is refused, a key pressed in one session changes only
-that one, deleting anything but a session is refused, and ending them
-leaves none. Both passed on a fresh boot of the k3s image on 2026-11-22.
-Idle sessions were ended by the hub after `IDLE_MINUTES` (set to 1 for
+`test/hub-test.py http://HUB:30999 EMULARIUM_DIR` tests the hub, with one
+host, and runs `session-test.py` on a session it creates: sessions become
+ready, a fifth is refused, a key pressed in one session changes only that
+one, deleting anything but a session is refused, and ending them leaves
+none. Both passed with the hub in k3s on 2026-11-22 (sessions ready in
+about 3 s), and with the podman hub on 2026-11-24, rootless podman 5.7 on
+an i5-7200U with its storage on a hard disk, at the lowest CPU priority
+(sessions ready in 6 to 10 s: podman starts a pod's containers one after
+another, about a second each). With the hub
+in k3s, idle sessions were ended by the hub after `IDLE_MINUTES` (set to 1 for
 the test) while a polled one stayed; that isn't in the scripts, as it
 takes minutes. The page itself was checked in headless Firefox, driven
 over WebDriver: the display has no noVNC toolbar; upload is off until an
@@ -154,3 +187,6 @@ a listing line, Continue to it, Stop and Run.
 - A board's UART on TCP and VCD traces aren't reachable from the page;
   a UART without `tcp` prints to the output.
 - Sessions are lost when their pod goes; Download is the way to keep one.
+- Sessions don't move: a host that goes takes its sessions with it. The
+  hub leaves out a host it can't reach, and places new sessions on the
+  others, until it is back.

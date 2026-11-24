@@ -27,8 +27,9 @@ them together for the browser:
   /websockify          WebSocket to websockify, which speaks VNC to Emularium
   anything else        proxied to the editor (it uses /, /api/save, ...)
 
-Usage: front.py [--port N]       serve
-       front.py --init TEMPLATE  fill an empty /work from a template board
+Usage: front.py [--port N] [--template T]
+  serve; with --template, first fill /work from boards/T if it has no board
+  yet. The editor and the emulator loop wait for /work/board.toml.
 """
 
 import argparse
@@ -408,12 +409,10 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--port", type=int, default=8080)
-    ap.add_argument("--init", metavar="TEMPLATE")
+    ap.add_argument("--template", choices=sorted(TEMPLATES))
     a = ap.parse_args()
-    if a.init:
-        if not os.path.exists(path("board.toml")):
-            use_template(a.init)
-        return
+    if a.template and not os.path.exists(path("board.toml")):
+        use_template(a.template)
     server = ThreadingHTTPServer(("0.0.0.0", a.port), Handler)
     server.daemon_threads = True
     print(f"Emularium session on port {a.port}", flush=True)

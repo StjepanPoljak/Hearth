@@ -4,7 +4,8 @@ apart and capped; the hub ends only its own sessions; and a session it
 creates passes session-test.py.
 
 Usage: hub-test.py http://HOST:30999 EMULARIUM_DIR
-  Expects no sessions at the start, and MAX_SESSIONS at its default, 4;
+  Expects no sessions at the start, one host, and MAX_SESSIONS at its
+  default, 4;
   ends every session it made.
 """
 import json, os, subprocess, sys, time, urllib.error, urllib.request
@@ -85,7 +86,7 @@ ok(before[1] == after[1] and before[0] != after[0],
 for name in ("emularium-hub", "kubernetes", "emularium-abc", "emularium-000000"):
     code, j = call("DELETE", f"/api/sessions/{name}")
     ok(code == 400, f"DELETE {name} is refused ({j.get('error')})")
-ok(call("GET", "/api/sessions")[0] == 200, "the hub, and its own Service, are still there after them")
+ok(call("GET", "/api/sessions")[0] == 200, "the hub is still there after them")
 
 for name in made:
     call("DELETE", f"/api/sessions/{name}")

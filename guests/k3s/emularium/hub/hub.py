@@ -1,35 +1,40 @@
 #!/usr/bin/env python3
 """The Emularium hub: gives each user a session of their own. "New session"
-creates a session pod (as ../session/session.yaml describes one) and a
-NodePort Service for it through the Kubernetes API, and sends the browser
-there. Sessions go when their user ends them, when no page has used them
-for IDLE_MINUTES, or after MAX_HOURS; at most MAX_SESSIONS run at once.
+creates a podman pod (as ../session/session.yaml describes one for k3s)
+on the host with the fewest sessions, publishes its front on a port of
+that host, and sends the browser there. Sessions go when their user ends
+them, when no page has used them for IDLE_MINUTES, or after MAX_HOURS; at
+most MAX_SESSIONS run on each host.
 
   /                       the hub's page
   /api/sessions           GET: the sessions; POST ?template=T: a new one
   /api/sessions/NAME      DELETE: end it
 
-The pod's ServiceAccount may create, list and delete pods and services in
-its namespace (hub.yaml). There are no accounts: anyone who reaches the hub
-can start and end sessions, so it belongs on a trusted network only.
+HOSTS names the hosts, space-separated: "local" is this machine's podman,
+any other name a podman system connection, e.g. after
+  podman system connection add pi1 ssh://pi@pi1/run/user/1000/podman/podman.sock
+with the session image loaded on each. A session's address is its host's
+from that connection's URI, and the browser's address of the hub for a
+local one. There are no accounts: anyone who reaches the hub can start and
+end sessions, so it belongs on a trusted network only.
 """
 
-import calendar
 import json
 import os
 import re
 import secrets
-import ssl
+import subprocess
 import sys
 import threading
 import time
-import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-SA = "/var/run/secrets/kubernetes.io/serviceaccount"
 IMAGE = os.environ.get("SESSION_IMAGE", "emularium-session:1")
+HOSTS = os.environ.get("HOSTS", "local").split()
+FIRST_PORT, LAST_PORT = map(int, os.environ.get("PORTS", "31000-31099").split("-"))
+PORTS = range(FIRST_PORT, LAST_PORT + 1)
 MAX_SESSIONS = int(os.environ.get("MAX_SESSIONS", "4"))
 IDLE_MINUTES = int(os.environ.get("IDLE_MINUTES", "30"))
 MAX_HOURS = int(os.environ.get("MAX_HOURS", "8"))
@@ -37,98 +42,75 @@ TEMPLATES = ("tetris", "spiram")
 LABEL = "emularium-hub/session"
 SESSION_NAME = re.compile(r"emularium-[0-9a-f]{6}")
 HERE = os.path.dirname(os.path.abspath(__file__))
+# Emularium's schematic editor, once the front has put a board in /work.
+EDITOR = ["sh", "-c", "while [ ! -e /work/board.toml ]; do sleep 0.2; done; "
+          "exec python3 /opt/emularium/tools/schematic.py /work/board.toml --no-browser --port 8001"]
 
 
-class Kube:
-    """Just enough of the Kubernetes API, with the pod's ServiceAccount."""
+class Podman:
+    """One host's podman, through the podman command."""
 
-    def __init__(self):
-        self.base = "https://{}:{}".format(os.environ["KUBERNETES_SERVICE_HOST"],
-                                           os.environ["KUBERNETES_SERVICE_PORT"])
-        self.ctx = ssl.create_default_context(cafile=f"{SA}/ca.crt")
-        with open(f"{SA}/namespace") as f:
-            self.ns = f.read().strip()
+    def __init__(self, host):
+        self.host = host
+        self.args = ["podman"] if host == "local" else ["podman", "--connection", host]
+        self.address = None                     # None: the browser's address of the hub
+        if host != "local":
+            conns = json.loads(subprocess.run(["podman", "system", "connection", "list", "--format", "json"],
+                                              capture_output=True, text=True, check=True).stdout)
+            uri = next((c["URI"] for c in conns if c["Name"] == host), None)
+            if uri is None:
+                sys.exit(f"no podman connection {host!r}: podman system connection add {host} ssh://...")
+            self.address = urlparse(uri).hostname
 
-    def call(self, method, path, body=None, missing_ok=False):
-        with open(f"{SA}/token") as f:          # rotated by the kubelet
-            token = f.read().strip()
-        req = urllib.request.Request(self.base + path, method=method,
-                                     data=json.dumps(body).encode() if body is not None else None,
-                                     headers={"Authorization": f"Bearer {token}",
-                                              "Content-Type": "application/json"})
-        try:
-            with urllib.request.urlopen(req, context=self.ctx, timeout=15) as r:
-                return json.loads(r.read())
-        except urllib.error.HTTPError as e:
-            if e.code == 404 and missing_ok:
-                return None
-            raise RuntimeError(f"{method} {path}: {e.code} {e.read().decode(errors='replace')[:300]}")
+    def run(self, *args, check=True):
+        r = subprocess.run(self.args + list(args), capture_output=True, text=True, timeout=60)
+        if r.returncode and check:
+            raise RuntimeError(f"{self.host}: podman {' '.join(args[:2])}: {r.stderr.strip()[-300:]}")
+        return r
 
     def pods(self):
-        return self.call("GET", f"/api/v1/namespaces/{self.ns}/pods?labelSelector={LABEL}")["items"]
+        """The host's sessions, as podman pod ps describes them."""
+        return json.loads(self.run("pod", "ps", "--filter", f"label={LABEL}", "--format", "json").stdout or "[]")
 
-    def services(self):
-        return self.call("GET", f"/api/v1/namespaces/{self.ns}/services?labelSelector={LABEL}")["items"]
-
-
-def session_pod(name, template):
-    """The pod of ../session/session.yaml, named for this session."""
-    def c(cname, command, cpu, mem, limit, work=True, cpu_limit=None):
-        lim = {"memory": limit}
-        if cpu_limit:
-            lim["cpu"] = cpu_limit
-        spec = {"name": cname, "image": IMAGE, "imagePullPolicy": "Never", "command": command,
-                "resources": {"requests": {"cpu": cpu, "memory": mem}, "limits": lim}}
-        if work:
-            spec["volumeMounts"] = [{"name": "work", "mountPath": "/work"}]
-        return spec
-    front = c("front", ["python3", "/opt/session/front.py", "--port", "8080"], "20m", "32Mi", "128Mi")
-    front["ports"] = [{"name": "http", "containerPort": 8080}]
-    front["readinessProbe"] = {"httpGet": {"path": "/session/idle", "port": "http"}, "periodSeconds": 5}
-    init = c("template", ["python3", "/opt/session/front.py", "--init", template], "10m", "16Mi", "64Mi")
-    return {
-        "apiVersion": "v1", "kind": "Pod",
-        "metadata": {"name": name, "labels": {"app": "emularium-session", LABEL: name}},
-        "spec": {
-            "initContainers": [init],
-            "containers": [
-                front,
-                c("editor", ["python3", "/opt/emularium/tools/schematic.py", "/work/board.toml",
-                             "--no-browser", "--port", "8001"], "10m", "32Mi", "128Mi"),
-                c("emulator", ["emulator-loop"], "350m", "16Mi", "128Mi", cpu_limit="1"),
-                c("websockify", ["websockify", "127.0.0.1:6080", "127.0.0.1:5900"], "10m", "16Mi", "64Mi",
-                  work=False),
-            ],
-            "volumes": [{"name": "work", "emptyDir": {"sizeLimit": "16Mi"}}],
-            "automountServiceAccountToken": False,
-            # Nothing in a session saves anything on the way out.
-            "terminationGracePeriodSeconds": 2,
-        },
-    }
+    def pods_or_none(self):
+        """The same, or None for a host that can't be reached just now."""
+        try:
+            return self.pods()
+        except (RuntimeError, subprocess.TimeoutExpired, ValueError) as e:
+            print(e, file=sys.stderr, flush=True)
+            return None
 
 
-def session_service(name):
-    return {
-        "apiVersion": "v1", "kind": "Service",
-        "metadata": {"name": name, "labels": {LABEL: name}},
-        "spec": {"type": "NodePort", "selector": {LABEL: name},
-                 "ports": [{"port": 8080, "targetPort": "http"}]},
-    }
+def create_session(pm, name, template, port):
+    """The pod of ../session/session.yaml, named for this session: its
+    containers share the pod's network namespace and /work, a tmpfs
+    volume that goes with the session. The volume is the pod's, so that
+    its infra container keeps it mounted: podman unmounts a tmpfs volume,
+    and loses what is in it, once no container uses it. The front fills
+    /work from the template as it starts, and the editor waits for it."""
+    pm.run("volume", "create", "--label", f"{LABEL}={name}",
+           "--opt", "type=tmpfs", "--opt", "device=tmpfs", "--opt", "o=size=16m", name)
+    pm.run("pod", "create", "--name", name, "--label", f"{LABEL}={name}",
+           "--label", f"emularium-hub/port={port}", "--label", f"emularium-hub/created={int(time.time())}",
+           "--publish", f"{port}:8080", "--volume", f"{name}:/work")
+
+    def c(cname, command, memory, *extra):
+        pm.run("create", "--pod", name, "--name", f"{name}-{cname}", "--pull", "never",
+               "--memory", memory, *extra, IMAGE, *command)
+    c("front", ["python3", "/opt/session/front.py", "--port", "8080", "--template", template],
+      "128m", "--restart", "always")
+    c("editor", EDITOR, "128m", "--restart", "always")
+    # A board simulates its PIC in real time: about a third of a core. The
+    # limit keeps a runaway board from starving the other sessions.
+    c("emulator", ["emulator-loop"], "128m", "--cpus", "1", "--restart", "always")
+    c("websockify", ["websockify", "127.0.0.1:6080", "127.0.0.1:5900"], "64m", "--restart", "always")
+    pm.run("pod", "start", name)
 
 
-def age_seconds(obj):
-    """Kubernetes' timestamps are UTC, e.g. 2026-11-21T06:30:00Z."""
-    created = calendar.timegm(time.strptime(obj["metadata"]["creationTimestamp"], "%Y-%m-%dT%H:%M:%SZ"))
-    return time.time() - created
-
-
-def idle_seconds(pod):
+def idle_seconds(address, port):
     """What the session's front says, or None while it can't be asked."""
-    ip = pod.get("status", {}).get("podIP")
-    if not ip:
-        return None
     try:
-        with urllib.request.urlopen(f"http://{ip}:8080/session/idle", timeout=3) as r:
+        with urllib.request.urlopen(f"http://{address or '127.0.0.1'}:{port}/session/idle", timeout=3) as r:
             return json.loads(r.read())["idle"]
     except (OSError, ValueError, KeyError):
         return None
@@ -136,62 +118,68 @@ def idle_seconds(pod):
 
 class Hub:
     def __init__(self):
-        self.kube = Kube()
+        self.hosts = [Podman(h) for h in HOSTS]
         self.lock = threading.Lock()
 
     def sessions(self):
-        ports = {s["metadata"]["name"]: s["spec"]["ports"][0].get("nodePort")
-                 for s in self.kube.services()}
         out = []
-        for p in self.kube.pods():
-            name = p["metadata"]["name"]
-            statuses = p.get("status", {}).get("containerStatuses") or []
-            ending = "deletionTimestamp" in p["metadata"]
-            out.append({
-                "name": name,
-                "phase": "Ending" if ending else p.get("status", {}).get("phase", "Pending"),
-                "ready": not ending and bool(statuses) and all(s.get("ready") for s in statuses),
-                "nodePort": ports.get(name),
-                "age": int(age_seconds(p)),
-                "idle": idle_seconds(p),
-            })
+        for pm in self.hosts:
+            for p in pm.pods_or_none() or []:
+                labels = p.get("Labels") or {}
+                port = int(labels["emularium-hub/port"])
+                idle = idle_seconds(pm.address, port)
+                out.append({
+                    "name": p["Name"],
+                    "host": pm.host,
+                    "address": pm.address,
+                    "port": port,
+                    "phase": p.get("Status", "Created"),
+                    "ready": p.get("Status") == "Running" and idle is not None,
+                    "age": int(time.time() - int(labels["emularium-hub/created"])),
+                    "idle": idle,
+                })
         return sorted(out, key=lambda s: s["age"])
 
     def create(self, template):
+        """Starts a session on the host with the fewest, and returns its
+        name, address and port."""
         if template not in TEMPLATES:
             raise ValueError(f"no template {template!r}")
         with self.lock:
-            if len(self.kube.pods()) >= MAX_SESSIONS:
-                raise ValueError(f"all {MAX_SESSIONS} sessions are in use; try again later")
+            counts = [(len(pods), i, pm, pods) for i, pm in enumerate(self.hosts)
+                      for pods in [pm.pods_or_none()] if pods is not None]
+            if not counts:
+                raise RuntimeError("no host can be reached")
+            n, _, pm, pods = min(counts, key=lambda c: c[:2])
+            if n >= MAX_SESSIONS:
+                raise ValueError(f"all {MAX_SESSIONS * len(self.hosts)} sessions are in use; try again later")
+            used = {int((p.get("Labels") or {}).get("emularium-hub/port", 0)) for p in pods}
+            port = next((p for p in PORTS if p not in used), None)
+            if port is None:
+                raise ValueError(f"no free port on {pm.host}")
             name = "emularium-" + secrets.token_hex(3)
-            ns = self.kube.ns
-            self.kube.call("POST", f"/api/v1/namespaces/{ns}/pods", session_pod(name, template))
             try:
-                svc = self.kube.call("POST", f"/api/v1/namespaces/{ns}/services", session_service(name))
-            except RuntimeError:
-                self.delete(name)
+                create_session(pm, name, template, port)
+            except (RuntimeError, subprocess.TimeoutExpired):
+                self.remove(pm, name)
                 raise
-        return name, svc["spec"]["ports"][0]["nodePort"]
+        return name, pm.address, port
+
+    def remove(self, pm, name):
+        pm.run("pod", "rm", "--force", "--time", "2", name, check=False)
+        pm.run("volume", "rm", "--force", name, check=False)
 
     def delete(self, name):
-        """Deletes a session's Service and pod, and nothing else: only names
-        the hub makes, and only objects labelled as that session (its Role
-        allows deleting any pod or Service in the namespace, the hub's own
-        Service included)."""
+        """Ends a session, and nothing else: only names the hub makes, and
+        only pods labelled as that session."""
         if not SESSION_NAME.fullmatch(name):
             raise ValueError("not a session")
-        ns = self.kube.ns
-        found = False
-        for kind in ("services", "pods"):
-            obj = self.kube.call("GET", f"/api/v1/namespaces/{ns}/{kind}/{name}", missing_ok=True)
-            if obj is None:
-                continue
-            if obj["metadata"].get("labels", {}).get(LABEL) != name:
-                raise ValueError("not a session")
-            self.kube.call("DELETE", f"/api/v1/namespaces/{ns}/{kind}/{name}", missing_ok=True)
-            found = True
-        if not found:
-            raise ValueError("no such session")
+        for pm in self.hosts:
+            if any(p["Name"] == name and (p.get("Labels") or {}).get(LABEL) == name
+                   for p in pm.pods_or_none() or []):
+                self.remove(pm, name)
+                return
+        raise ValueError("no such session")
 
     def reap(self):
         """Ends sessions nobody uses, and ones past their time."""
@@ -224,10 +212,10 @@ def handler(hub):
             self.end_headers()
             self.wfile.write(body)
 
-        def host(self):
-            """The node's address as the browser knows it: a session's
-            NodePort is on the same address as the hub's."""
-            return (self.headers.get("Host") or "localhost").rsplit(":", 1)[0]
+        def url(self, address, port):
+            """A local session is on the hub's address as the browser knows it."""
+            host = address or (self.headers.get("Host") or "localhost").rsplit(":", 1)[0]
+            return f"http://{host}:{port}/session/"
 
         def do_GET(self):
             url = urlparse(self.path)
@@ -237,12 +225,11 @@ def handler(hub):
             if url.path == "/api/sessions":
                 try:
                     sessions = hub.sessions()
-                except RuntimeError as e:
+                except (RuntimeError, subprocess.TimeoutExpired) as e:
                     return self.reply(502, {"error": str(e)})
                 for s in sessions:
-                    if s["nodePort"]:
-                        s["url"] = f"http://{self.host()}:{s['nodePort']}/session/"
-                return self.reply(200, {"sessions": sessions, "max": MAX_SESSIONS,
+                    s["url"] = self.url(s.pop("address"), s["port"])
+                return self.reply(200, {"sessions": sessions, "max": MAX_SESSIONS * len(hub.hosts),
                                         "templates": TEMPLATES, "idleMinutes": IDLE_MINUTES})
             self.reply(404, {"error": "not found"})
 
@@ -253,12 +240,12 @@ def handler(hub):
                 return self.reply(404, {"error": "not found"})
             template = parse_qs(url.query).get("template", ["tetris"])[0]
             try:
-                name, port = hub.create(template)
+                name, address, port = hub.create(template)
             except ValueError as e:
                 return self.reply(409, {"error": str(e)})
-            except RuntimeError as e:
+            except (RuntimeError, subprocess.TimeoutExpired) as e:
                 return self.reply(502, {"error": str(e)})
-            self.reply(201, {"name": name, "url": f"http://{self.host()}:{port}/session/"})
+            self.reply(201, {"name": name, "url": self.url(address, port)})
 
         def do_DELETE(self):
             url = urlparse(self.path)
@@ -269,7 +256,7 @@ def handler(hub):
                 hub.delete(url.path[len(prefix):])
             except ValueError as e:
                 return self.reply(400, {"error": str(e)})
-            except RuntimeError as e:
+            except (RuntimeError, subprocess.TimeoutExpired) as e:
                 return self.reply(502, {"error": str(e)})
             self.reply(200, {"ok": True})
     return Handler
@@ -278,9 +265,10 @@ def handler(hub):
 def main():
     hub = Hub()
     threading.Thread(target=hub.reap, daemon=True).start()
-    server = ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("PORT", "8080"))), handler(hub))
+    server = ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("PORT", "30999"))), handler(hub))
     server.daemon_threads = True
-    print(f"Emularium hub: at most {MAX_SESSIONS} sessions, idle after {IDLE_MINUTES} min", flush=True)
+    print(f"Emularium hub: {' '.join(HOSTS)}, at most {MAX_SESSIONS} sessions each, "
+          f"idle after {IDLE_MINUTES} min", flush=True)
     server.serve_forever()
 
 

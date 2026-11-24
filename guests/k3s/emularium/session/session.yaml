@@ -14,19 +14,13 @@ metadata:
   labels:
     app: emularium-session
 spec:
-  initContainers:
-    # The board to start from, unless /work has one already.
-    - name: template
-      image: emularium-session:1
-      imagePullPolicy: Never
-      command: ["python3", "/opt/session/front.py", "--init", "tetris"]
-      volumeMounts:
-        - { name: work, mountPath: /work }
   containers:
+    # The front fills /work from the template, unless it has a board
+    # already; the editor and the emulator loop wait for it.
     - name: front
       image: emularium-session:1
       imagePullPolicy: Never
-      command: ["python3", "/opt/session/front.py", "--port", "8080"]
+      command: ["python3", "/opt/session/front.py", "--port", "8080", "--template", "tetris"]
       ports:
         - { name: http, containerPort: 8080 }
       readinessProbe:
@@ -40,8 +34,8 @@ spec:
     - name: editor
       image: emularium-session:1
       imagePullPolicy: Never
-      command: ["python3", "/opt/emularium/tools/schematic.py", "/work/board.toml",
-                "--no-browser", "--port", "8001"]
+      command: ["sh", "-c", "while [ ! -e /work/board.toml ]; do sleep 0.2; done;
+                exec python3 /opt/emularium/tools/schematic.py /work/board.toml --no-browser --port 8001"]
       resources:
         requests: { cpu: 10m, memory: 32Mi }
         limits: { memory: 128Mi }

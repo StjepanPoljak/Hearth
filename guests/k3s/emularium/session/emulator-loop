@@ -9,6 +9,8 @@
 # keeps) are set again on each run. The state counts the runs, so that the
 # page can tell a new run from the last one.
 cd "${WORK:-/work}" || exit 1
+# The front puts the template's board here as it starts.
+while [ ! -e board.toml ]; do sleep 0.2; done
 run=0
 wait_run() {
     while [ ! -e .restart ]; do sleep 0.3; done
