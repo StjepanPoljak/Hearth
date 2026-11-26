@@ -24,8 +24,9 @@ them. They are for a trusted network, such as Hearth's host-only tap.
     └──── :31xxx ─────► session pod on one host (as session/session.yaml)
                          front.py      the pod's only port: the page, uploads,
                                        Run and Stop, the debugger, templates,
-                                       download; passes the rest through to
-                                       the editor and websockify
+                                       download, an MCP server for an AI;
+                                       passes the rest through to the
+                                       editor and websockify
                          schematic.py  Emularium's editor, on 127.0.0.1:8001
                          emulator-loop Emularium on /work/board.toml, VNC on
                                        127.0.0.1:5900, its debugger on
@@ -80,6 +81,38 @@ new session goes to the host with the fewest, on the first free port of
 31000-31099 there (`PORTS`). The hub keeps no state of its own: a
 session's port and start time are labels on its pod, so a restarted hub
 finds its sessions again. It ends only pods labelled as its sessions.
+
+## An AI in a session
+
+A session is also a Model Context Protocol server, at `/session/mcp`
+(Streamable HTTP; plain JSON answers, no event stream or session ids). An
+AI can do what the page does: read and save the board file, read and
+upload a part's firmware, Run and Stop, use the debugger, see the display
+and press the keypad's keys. For Claude Code:
+
+```sh
+claude mcp add --transport http emularium http://HOST:31000/session/mcp
+```
+
+| Tool | Does |
+|---|---|
+| `get_status` | whether the board runs, the debugger's status, Emularium's output |
+| `get_board` / `save_board` | board.toml, and which parts take a file; save says what `emularium --check` makes of it |
+| `get_firmware` / `upload_firmware` | a part's file: an MCU's Intel HEX, a memory's image in base64; upload restarts the board |
+| `run` / `stop` | as the page's buttons; `paused` stops at the first instruction |
+| `debug` | one command for Emularium's debugger, e.g. `break U1 0x5a`, `step`, `regs` |
+| `screenshot` | the display as a PNG, small displays enlarged, optionally after `wait_ms` |
+| `press_keys` | keys on the keypad, one after another |
+| `use_template` | start over from Tetris or the SPI RAM test |
+
+The run, upload and template tools wait for the new run to load, or fail,
+and answer with its state and output. The display and keys go over VNC to
+Emularium beside the page's viewer, so a person can watch the AI work.
+When the AI changes the board, the page reloads its editor, which would
+otherwise save its own copy over the change; unsaved edits in it are lost.
+Like the page, the server trusts whoever reaches it. It refuses requests
+whose `Origin` isn't the session's own address, so that a web page
+elsewhere can't drive it through a browser.
 
 ## Building
 
@@ -163,6 +196,21 @@ stopped, with its error; templates and download work. It reads the
 board's display and presses its keys over noVNC's WebSocket
 (`test/wsvnc.py`).
 
+`test/mcp-test.py URL EMULARIUM_DIR` tests a session's MCP server, as an
+AI's client would use it: initialize (in the client's protocol version,
+or the server's latest), notifications, ping, tools/list, and errors for
+an unknown method or tool, missing arguments, JSON that isn't, and a
+foreign `Origin`; then each tool, checked by what the board does: the
+title screen read back from screenshot's PNG (the same 17152 lit pixels
+session-test.py counts over VNC), a key that starts a game, pause and
+step in the debugger, a run started paused, firmware read back, refused
+when it isn't HEX or has a bad checksum, and other firmware run instead;
+a board saved and read back, the page told to reload its editor, TOML
+that doesn't parse refused, and a board Emularium can't load saved with
+`--check`'s objection and refused by Run; Stop, and the templates. It
+passed, and session-test.py again beside it, on 2026-11-24 on a podman
+session, over IPv4 and IPv6.
+
 `test/hub-test.py http://HUB:30999 EMULARIUM_DIR` tests the hub, with one
 host, and runs `session-test.py` on a session it creates: sessions become
 ready, a fifth is refused, a key pressed in one session changes only that
@@ -183,8 +231,9 @@ a listing line, Continue to it, Stop and Run.
 
 - Accounts: a session belongs to whoever has its address.
 - A PIC assembler: Alpine has no `gputils`, so firmware is assembled
-  elsewhere and uploaded as HEX.
-- A board's UART on TCP and VCD traces aren't reachable from the page;
+  elsewhere and uploaded as HEX, by a person or an AI.
+- A board's UART on TCP and VCD traces aren't reachable from the page or
+  the MCP server;
   a UART without `tcp` prints to the output.
 - Sessions are lost when their pod goes; Download is the way to keep one.
 - Sessions don't move: a host that goes takes its sessions with it. The

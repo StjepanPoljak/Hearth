@@ -264,7 +264,7 @@ async function loadRom(dev) {
 
 // ---- the debugger ------------------------------------------------------------
 
-let status = null, dbg = null, lastRun = null;
+let status = null, dbg = null, lastRun = null, lastEdits = null;
 const device = () => dbg?.devices.find(d => d.name === $("dev").value) ?? dbg?.devices[0];
 const stopped = () => dbg?.state === "stopped";
 
@@ -377,6 +377,14 @@ async function refresh() {
       if (lastRun !== null) setTimeout(reconnect, 800); else connect();
       lastRun = st[1];
     }
+    // The board changed outside the editor (a template, or an AI through
+    // /session/mcp): reload the editor, or its next Save would undo that.
+    if (lastEdits !== null && status.boardEdits !== lastEdits) {
+      $("editor").src = "/?t=" + Date.now();
+      rom.key = null;
+      loadParts();
+    }
+    lastEdits = status.boardEdits;
     $("tmpl").textContent = status.template ? "from " + status.template : "";
     const log = $("log"), atEnd = log.scrollTop + log.clientHeight >= log.scrollHeight - 4;
     if (log.textContent !== status.log) {
@@ -417,11 +425,8 @@ $("template").onchange = async e => {
   }
   try {
     await post("/session/template?name=" + encodeURIComponent(name));
-    $("editor").src = "/?t=" + Date.now();
-    rom.key = null;
     say("Started over from " + name + ".");
-    loadParts();
-    refresh();
+    refresh();                          // which reloads the editor
   } catch (err) { say(err.message, true); }
 };
 
