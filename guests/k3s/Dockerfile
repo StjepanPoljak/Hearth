@@ -47,7 +47,7 @@ COPY rootfs/ /
 # checked it out; a root login on the console; cgroup v2 only, as k3s wants.
 RUN cd / && chmod go-w etc var var/lib && \
     chmod -R go-w etc/fstab etc/hosts etc/hostname etc/inittab etc/resolv.conf \
-        etc/network etc/rancher var/lib/rancher && \
+        etc/network etc/rancher etc/conf.d/k3s var/lib/rancher && \
     echo ttyS0 >> /etc/securetty && \
     sed -i 's/^#\?rc_cgroup_mode=.*/rc_cgroup_mode="unified"/' /etc/rc.conf
 

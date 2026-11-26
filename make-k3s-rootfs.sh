@@ -124,6 +124,9 @@ if [ -f /etc/rancher/k3s/k3s.env ]; then . /etc/rancher/k3s/k3s.env; fi
 set +o allexport
 SERVICE
 chmod 755 "$OVERLAY/etc/init.d/k3s"
+# One OS thread for k3s's Go code at a time: more make an idle node wake
+# its vcpus for each goroutine handover (guests/k3s/rootfs/etc/conf.d/k3s).
+echo GOMAXPROCS=1 > "$OVERLAY/etc/rancher/k3s/k3s.env"
 ln -s /etc/init.d/k3s "$OVERLAY/etc/runlevels/default/k3s"
 
 OVERLAY=$OVERLAY "$DIR/make-alpine-rootfs.sh" "$OUT" "$SIZE"

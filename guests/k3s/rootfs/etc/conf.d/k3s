@@ -1,0 +1,11 @@
+# k3s options
+export PATH="/usr/libexec/cni/:$PATH"
+K3S_EXEC="server"
+K3S_OPTS=""
+
+# One OS thread for k3s's Go code at a time (containerd, which it starts,
+# too). With more, an idle node's goroutines hand work to each other
+# across the vcpus, and each handover wakes a halted vcpu: on 2 vcpus
+# that took the idle node from 0.29 to 0.38 of a host core, with 490
+# function-call IPIs/s instead of 140. Pods still get every vcpu.
+export GOMAXPROCS=1
