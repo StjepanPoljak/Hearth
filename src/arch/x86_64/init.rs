@@ -10,6 +10,7 @@ use zerocopy::byteorder::{ LE, U32, U64 };
 use object::read::elf::{ElfFile64, SectionHeader};
 use object::{Endianness, Object};
 use super::acpi::{ write_acpi_tables, Platform, VirtioSlot };
+use super::pci::{ PCI_CONFIG_ADDRESS, PCI_IO_WINDOW, PCI_MMIO_WINDOW };
 use super::power::{ SLEEP_CONTROL_PORT, SLEEP_STATUS_PORT, S5_SLEEP_TYPE };
 use super::i8042::{ I8042_DATA, I8042_COMMAND, I8042_IRQ };
 use super::io::{ UART_PORT, UART_IRQ };
@@ -295,7 +296,9 @@ impl VM {
             uart_port: UART_PORT, uart_irq: UART_IRQ,
             i8042_data: I8042_DATA, i8042_command: I8042_COMMAND, i8042_irq: I8042_IRQ,
             sleep_control_port: SLEEP_CONTROL_PORT, sleep_status_port: SLEEP_STATUS_PORT,
-            s5_sleep_type: S5_SLEEP_TYPE
+            s5_sleep_type: S5_SLEEP_TYPE,
+            pci_config_port: PCI_CONFIG_ADDRESS,
+            pci_io_window: PCI_IO_WINDOW, pci_mmio_window: PCI_MMIO_WINDOW
         };
         let mut virtio = vec![
             VirtioSlot { addr: VIRTIO_BLK_MMIO_ADDR, size: VIRTIO_MMIO_SIZE as u32, gsi: VIRTIO_BLK_IRQ },

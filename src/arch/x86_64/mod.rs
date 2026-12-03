@@ -6,6 +6,7 @@ mod io;
 mod mmio;
 mod i8042;
 mod vga;
+mod pci;
 
 pub use init::{arch_init, arch_pre_vcpu_init};
 pub use acpi::MAX_CPUS;

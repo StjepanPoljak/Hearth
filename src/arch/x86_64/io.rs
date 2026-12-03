@@ -6,6 +6,7 @@ use libc::_IOW;
 use std::collections::VecDeque;
 use super::i8042::{ I8042, I8042_DATA, I8042_COMMAND };
 use super::power::{ AcpiSleep, ResetControl, SLEEP_CONTROL_PORT, SLEEP_STATUS_PORT, RESET_CONTROL_PORT };
+use super::pci::{ HostBridge, HOST_BRIDGE_ADDR, PCI_CONFIG_ADDRESS, PCI_CONFIG_DATA };
 use super::vga::{ Vga, VGA_PORTS, VGA_FRAMEBUFFER, VGA_FRAMEBUFFER_SIZE, VGA_DAC_WRITE_PORTS };
 
 const KVM_IRQ_LINE: libc::Ioctl = _IOW::<kvm_irq_level>(KVMIO, 0x61);
@@ -227,6 +228,7 @@ impl VM {
         self.io_devices.insert(DeviceId::ResetControl as u64, reset as Arc<Mutex<dyn IODevice>>);
 
         let mut pci_bus = self.pci_bus.lock().unwrap();
+        pci_bus.devices.insert(HOST_BRIDGE_ADDR, Arc::new(Mutex::new(HostBridge::new())) as Arc<Mutex<dyn PCIFunction>>);
         pci_bus.devices.insert(0x80001000, pci_test.clone() as Arc<Mutex<dyn PCIFunction>>);
 
         Ok(())
@@ -250,7 +252,7 @@ impl VM {
         /* PCI's CONFIG_ADDRESS answers only a dword at 0xcf8; byte and
          * word accesses to 0xcf8-0xcfb are other registers (0xcf9 is
          * reset control) or nothing. */
-        if io.port == 0xcf8 && io.size == 4 {
+        if io.port == PCI_CONFIG_ADDRESS && io.size == 4 {
             let mut pci_bus = self.pci_bus.lock().unwrap();
             let address = pci_bus.address;
             pio_access(io, direction, data,
@@ -258,10 +260,10 @@ impl VM {
                 |_, v| pci_bus.address = v & 0x80ff_fffc);
             return Ok(());
         }
-        if (0xcfc..=0xcff).contains(&io.port) {
+        if (PCI_CONFIG_DATA..=PCI_CONFIG_DATA + 3).contains(&io.port) {
             let pci_bus = self.pci_bus.lock().unwrap();
             let address = pci_bus.address;
-            let offset = (address & 0xfc) as u16 + (io.port - 0xcfc) as u16;
+            let offset = (address & 0xfc) as u16 + (io.port - PCI_CONFIG_DATA);
             /* Disabled config cycles and accesses crossing the dword find
              * no device: reads float to all ones, writes are dropped. */
             let crosses = (offset & 3) as usize + io.size as usize > 4;

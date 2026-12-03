@@ -14,6 +14,10 @@
  * _HID, LNRO0005. The FADT's sleep control and status registers, with
  * the DSDT's \_S5_, let the guest power off.
  *
+ * The DSDT's PCI0 is the root PCI bus, reached through config mechanism
+ * #1: Linux scans only the root buses ACPI gives it, and puts BARs in
+ * the I/O and memory windows PCI0's _CRS gives.
+ *
  * Every table is little-endian, whatever the host, and each one's bytes
  * sum to 0 mod 256. */
 
@@ -321,6 +325,44 @@ mod aml {
         out
     }
 
+    /* The General Flags of a ResourceProducer address space whose
+     * window is all of min to max: MinFixed, MaxFixed, PosDecode. */
+    const PRODUCER_FIXED: u8 = (1 << 3) | (1 << 2);
+    const SPACE_MEMORY: u8 = 0;
+    const SPACE_IO: u8 = 1;
+    const SPACE_BUS: u8 = 2;
+
+    /* A Word Address Space Descriptor, granularity and translation 0. */
+    fn word_space(space: u8, type_flags: u8, min: u16, max: u16) -> Vec<u8> {
+        let mut out = vec![0x88];
+        out.put16(13).put8(space).put8(PRODUCER_FIXED).put8(type_flags)
+            .put16(0).put16(min).put16(max).put16(0).put16(max - min + 1);
+        out
+    }
+
+    /* WordBusNumber(ResourceProducer, MinFixed, MaxFixed, PosDecode,
+     * 0, min, max, 0, max - min + 1) */
+    pub fn word_bus_number(min: u16, max: u16) -> Vec<u8> {
+        word_space(SPACE_BUS, 0, min, max)
+    }
+
+    /* WordIO(ResourceProducer, MinFixed, MaxFixed, PosDecode,
+     * EntireRange, 0, min, max, 0, max - min + 1) */
+    pub fn word_io(min: u16, max: u16) -> Vec<u8> {
+        const ENTIRE_RANGE: u8 = 3;
+        word_space(SPACE_IO, ENTIRE_RANGE, min, max)
+    }
+
+    /* DWordMemory(ResourceProducer, PosDecode, MinFixed, MaxFixed,
+     * NonCacheable, ReadWrite, 0, min, max, 0, max - min + 1) */
+    pub fn dword_memory(min: u32, max: u32) -> Vec<u8> {
+        const READ_WRITE: u8 = 1;
+        let mut out = vec![0x87];
+        out.put16(23).put8(SPACE_MEMORY).put8(PRODUCER_FIXED).put8(READ_WRITE)
+            .put32(0).put32(min).put32(max).put32(0).put32(max - min + 1);
+        out
+    }
+
     /* Interrupt(ResourceConsumer, Edge, ActiveHigh, Exclusive) { gsi } */
     pub fn interrupt_edge(gsi: u32) -> Vec<u8> {
         const CONSUMER: u8 = 1 << 0;
@@ -349,11 +391,16 @@ pub struct Platform {
     pub sleep_control_port: u16,
     pub sleep_status_port: u16,
     /* The SLP_TYP that means S5, soft off. */
-    pub s5_sleep_type: u8
+    pub s5_sleep_type: u8,
+    /* PCI's CONFIG_ADDRESS and CONFIG_DATA, 8 ports from here. */
+    pub pci_config_port: u16,
+    /* The root bus's windows for BARs, inclusive. */
+    pub pci_io_window: (u16, u16),
+    pub pci_mmio_window: (u32, u32)
 }
 
-/* The DSDT's AML: \_S5_, then \_SB with COM1, the i8042's keyboard port
- * and a device per virtio-mmio slot. Each _UID tells devices with the
+/* The DSDT's AML: \_S5_, then \_SB with COM1, the i8042's keyboard port,
+ * a device per virtio-mmio slot, and the root PCI bus. Each _UID tells devices with the
  * same _HID apart. */
 fn dsdt_aml(platform: &Platform, virtio: &[VirtioSlot]) -> Vec<u8> {
     use aml::*;
@@ -388,6 +435,20 @@ fn dsdt_aml(platform: &Platform, virtio: &[VirtioSlot]) -> Vec<u8> {
             ]))
         ].concat()));
     }
+    /* The root bus, segment 0, bus 0, with every bus number below it;
+     * the config ports are its own. */
+    devices.put(&device("PCI0", &[
+        name("_HID", &eisa_id("PNP0A03")),
+        name("_UID", &integer(0)),
+        name("_SEG", &integer(0)),
+        name("_BBN", &integer(0)),
+        name("_CRS", &resource_template(&[
+            word_bus_number(0, 0xff),
+            io(platform.pci_config_port, 8),
+            word_io(platform.pci_io_window.0, platform.pci_io_window.1),
+            dword_memory(platform.pci_mmio_window.0, platform.pci_mmio_window.1)
+        ]))
+    ].concat()));
     [s5, root_scope("_SB", &devices)].concat()
 }
 
@@ -426,7 +487,9 @@ mod tests {
 
     const PLATFORM: Platform = Platform {
         uart_port: 0x3f8, uart_irq: 4, i8042_data: 0x60, i8042_command: 0x64, i8042_irq: 1,
-        sleep_control_port: 0x600, sleep_status_port: 0x601, s5_sleep_type: 5
+        sleep_control_port: 0x600, sleep_status_port: 0x601, s5_sleep_type: 5,
+        pci_config_port: 0xcf8, pci_io_window: (0x1000, 0xffff),
+        pci_mmio_window: (0xe000_0000, 0xfebf_ffff)
     };
 
     fn slots() -> Vec<VirtioSlot> {
@@ -527,6 +590,14 @@ mod tests {
         assert_eq!(irq_no_flags(4), [0x22, 0x10, 0x00]);
         assert_eq!(memory32_fixed(0xd000_0000, 0x1000), [0x86, 9, 0, 1, 0, 0, 0, 0xd0, 0, 0x10, 0, 0]);
         assert_eq!(interrupt_edge(5), [0x89, 6, 0, 0x03, 1, 5, 0, 0, 0]);
+        /* As iasl encodes them, with general flags 0x0c. */
+        assert_eq!(word_bus_number(0, 0xff),
+                   [0x88, 13, 0, 2, 0x0c, 0, 0, 0, 0, 0, 0xff, 0, 0, 0, 0x00, 0x01]);
+        assert_eq!(word_io(0x1000, 0xffff),
+                   [0x88, 13, 0, 1, 0x0c, 3, 0, 0, 0x00, 0x10, 0xff, 0xff, 0, 0, 0x00, 0xf0]);
+        assert_eq!(dword_memory(0xe000_0000, 0xfebf_ffff),
+                   [0x87, 23, 0, 0, 0x0c, 1, 0, 0, 0, 0, 0, 0, 0, 0xe0, 0xff, 0xff, 0xbf, 0xfe,
+                    0, 0, 0, 0, 0, 0, 0xc0, 0x1e]);
         /* Buffer(size) { descriptors, end tag }. */
         assert_eq!(resource_template(&[irq_no_flags(1)]), [0x11, 8, 0x0a, 5, 0x22, 2, 0, 0x79, 0]);
     }
@@ -537,11 +608,13 @@ mod tests {
         let has = |needle: &[u8]| a.windows(needle.len()).any(|w| w == needle);
         /* Name(_S5_, Package() { 5, 0, 0, 0 }), first, at the root. */
         assert_eq!(&a[..12], &[0x08, b'_', b'S', b'5', b'_', 0x12, 7, 4, 0x0a, 5, 0, 0]);
-        for name in [&b"COM1"[..], b"PS2K", b"VR00", b"VR01", b"LNRO0005"] {
+        for name in [&b"COM1"[..], b"PS2K", b"VR00", b"VR01", b"LNRO0005", b"PCI0"] {
             assert!(has(name), "{:?} missing", std::str::from_utf8(name));
         }
         assert!(has(&aml::memory32_fixed(0xd001_0000, 0x200)));
         assert!(has(&aml::interrupt_edge(6)));
+        assert!(has(&aml::eisa_id("PNP0A03")));
+        assert!(has(&aml::dword_memory(0xe000_0000, 0xfebf_ffff)));
     }
 
     #[test]
