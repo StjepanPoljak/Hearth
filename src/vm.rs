@@ -26,6 +26,25 @@ pub trait IODevice: Send {
     fn handle(&mut self, io: &IO, base: *mut u8) -> Result<()>;
 }
 
+pub trait PCIFunction: Send {
+    fn config_read(&self, offset: u16, size: u8) -> u32;
+    fn config_write(&mut self, offset: u16, size: u8, value: u32);
+
+    fn mmio_read(&self, bar: u8, offset: u64, size: u8) -> u64;
+    fn mmio_write(&mut self, bar: u8, offset: u64, size: u8, value: u64);
+}
+
+pub struct PCIBus {
+    pub address: u32,
+    pub devices: HashMap<u32, Arc<Mutex<dyn PCIFunction>>>,
+}
+
+impl PCIBus {
+    fn new() -> Self {
+        Self { address: 0, devices: HashMap::<u32, Arc<Mutex<dyn PCIFunction>>>::new() }
+    }
+}
+
 /* Why the VM stopped, when nothing went wrong. */
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VmExit {
@@ -161,6 +180,7 @@ impl KvmDev {
             next_slot: 0,
             mmio_devices: MMIODevices::new(),
             io_devices: IODevices::new(),
+            pci_bus: Mutex::new(PCIBus::new()),
             display: None,
             keyboard: None,
             control: Arc::new(VmControl::new()) })
@@ -184,6 +204,7 @@ pub struct VM {
     next_slot: u32,
     pub mmio_devices: MMIODevices,
     pub io_devices: IODevices,
+    pub pci_bus: Mutex<PCIBus>,
     /* Set by the devices that provide them, for frontends such as RFB. */
     pub display: Option<Arc<dyn Display>>,
     pub keyboard: Option<Arc<Mutex<dyn Keyboard>>>,
