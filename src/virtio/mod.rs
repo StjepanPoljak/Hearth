@@ -21,12 +21,14 @@ mod mmio;
 mod blk;
 mod net;
 mod balloon;
+mod bpf;
 
 pub use queue::*;
 pub use mmio::*;
 pub use blk::*;
 pub use net::*;
 pub use balloon::*;
+pub use bpf::*;
 
 impl VM {
     /* Without a disk the slot still answers, as an empty one: the
@@ -47,6 +49,14 @@ impl VM {
     pub fn init_virtio_balloon(&mut self, addr: u64, irq: u32) {
         let balloon = VirtioMmio::new(VirtioBalloon::new(), self.fd, irq);
         self.add_mmio_device(addr, VIRTIO_MMIO_SIZE, balloon);
+    }
+
+    /* Only with --bpf, like the balloon. The program is attached through
+     * the BTF of the kernel. */
+    pub fn init_virtio_bpf(&mut self, path: &str, kernel: &str, addr: u64, irq: u32) -> Result<()> {
+        let bpf = VirtioMmio::new(VirtioBpf::new(path, kernel, self.guest_memory.clone())?, self.fd, irq);
+        self.add_mmio_device(addr, VIRTIO_MMIO_SIZE, bpf);
+        Ok(())
     }
 
     pub fn init_virtio_net(&mut self, config: &VmConfig, addr: u64, irq: u32) -> Result<()> {

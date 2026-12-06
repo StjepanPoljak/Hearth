@@ -35,6 +35,8 @@ pub struct VmConfig {
     pub tap: Option<String>,
     /* A virtio-balloon with free page reporting (x86 only so far). */
     pub balloon: bool,
+    /* A BPF object to load into the guest through virtio-bpf (x86 only). */
+    pub bpf: Option<String>,
     pub vnc: Option<String>,
     /* Written as for --serial, e.g. "pty" or "unix:/tmp/vm.sock". */
     #[serde(deserialize_with = "de_serial")]
@@ -56,6 +58,7 @@ impl Default for VmConfig {
             disk: None,
             tap: None,
             balloon: false,
+            bpf: None,
             vnc: None,
             serial: SerialSpec::Stdio
         }
@@ -87,6 +90,12 @@ impl VmConfig {
         check_range("cpus", self.cpus, 1, MAX_CPUS)?;
         if self.balloon && !cfg!(target_arch = "x86_64") {
             return Err("balloon is x86 only so far".into());
+        }
+        if self.bpf.is_some() && !cfg!(target_arch = "x86_64") {
+            return Err("bpf is x86 only so far".into());
+        }
+        if self.bpf.is_some() && self.linux.is_none() {
+            return Err("bpf needs linux, a vmlinux with BTF".into());
         }
         if let Some(memory) = self.memory {
             /* KVM maps guest memory in whole host pages. */

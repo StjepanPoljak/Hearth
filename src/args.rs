@@ -67,6 +67,13 @@ pub struct Args {
     #[arg(long)]
     balloon: bool,
 
+    /// Load this BPF object into the guest kernel through a virtio-bpf
+    /// device, and print what it writes to its ring buffer: an
+    /// experiment. The program's section is tp_btf/TRACEPOINT. The guest
+    /// kernel, a --linux vmlinux, needs CONFIG_VIRTIO_BPF and BTF (x86 only)
+    #[arg(long, value_name = "OBJECT")]
+    bpf: Option<String>,
+
     /// Kernel command line arguments (on x86 extra ones; on riscv64 the
     /// device tree's bootargs, unless --dtb is given; on aarch64 the DTB
     /// has them)
@@ -118,7 +125,7 @@ impl Args {
                 })*
             }
         }
-        set!(name, binary, linux, memory, dtb, initramfs, append, disk, tap, vnc);
+        set!(name, binary, linux, memory, dtb, initramfs, append, disk, tap, bpf, vnc);
         if self.balloon {
             config.balloon = true;
         }
