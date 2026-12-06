@@ -10,11 +10,12 @@
 # a tree you also develop in, export its HEAD first:
 #   git -C ~/linux archive --prefix=linux-src/ HEAD | tar -x -C build
 #
-# Build dependencies: gcc, make, flex, bison, bc, libelf-dev, libssl-dev.
+# Build dependencies: gcc, make, flex, bison, bc, libelf-dev, libssl-dev,
+# and pahole (dwarves) for the BTF.
 # Without them on the host, build in a container as your own user:
 #   docker run --rm -v "$(pwd)":/work -w /work debian:13 sh -c \
 #     "apt-get update && apt-get install -y build-essential flex bison bc \
-#      libelf-dev libssl-dev && setpriv --reuid=$(id -u) --regid=$(id -g) \
+#      libelf-dev libssl-dev dwarves && setpriv --reuid=$(id -u) --regid=$(id -g) \
 #      --clear-groups ./make-guest-kernel.sh build/linux-src"
 
 set -e
@@ -45,4 +46,10 @@ fi
 
 make -C "$SRC" O="$OUT" -j"$(nproc)" vmlinux
 
-echo "Built $OUT/vmlinux."
+# The DWARF the BTF was made from is most of vmlinux, which goes into
+# initramfs images (guests/nested). Keep it aside for debuggers; the BTF
+# and the symbol table stay in vmlinux.
+objcopy --only-keep-debug "$OUT/vmlinux" "$OUT/vmlinux.debug"
+objcopy --strip-debug --add-gnu-debuglink="$OUT/vmlinux.debug" "$OUT/vmlinux"
+
+echo "Built $OUT/vmlinux (debug info in $OUT/vmlinux.debug)."
