@@ -1,7 +1,8 @@
 use anyhow::Result;
-use crate::{ VirtioDevice, DescChain, GuestError, GuestMemory, VmControl, BpfLoader };
+use crate::{ VirtioDevice, DescChain, GuestError, GuestMemory, VmControl, BpfLoader, Program };
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{ Arc, Mutex };
+use std::time::{ Duration, SystemTime };
 
 /* virtio-vsock, only as much as --bpf-vsock needs: the one connection
  * the guest kernel's vsock BPF loader makes at boot, to the host's port
@@ -10,7 +11,10 @@ use std::sync::Arc;
  * Hearth, or a struct vsock_bpf_reply from the guest, laid out as their
  * virtio-bpf counterparts; see the guest's include/uapi/linux/vsock_bpf.h.
  * No host socket is behind it: Hearth itself is the host's end. The
- * packets are include/uapi/linux/virtio_vsock.h's. */
+ * packets are include/uapi/linux/virtio_vsock.h's.
+ *
+ * Hearth keeps the connection open, and when the object file changes,
+ * loads its programs again in place of the ones running. */
 
 const VIRTIO_ID_VSOCK: u32 = 19;
 const QUEUE_RX: u32 = 0;
@@ -32,14 +36,15 @@ const OP_SHUTDOWN: u16 = 4;
 const OP_RW: u16 = 5;
 const OP_CREDIT_UPDATE: u16 = 6;
 const OP_CREDIT_REQUEST: u16 = 7;
-/* Neither side sends more. */
-const SHUTDOWN_BOTH: u32 = 3;
 
 /* What Hearth tells the guest it can take before it says it has read it:
  * a reply is read as soon as it is whole. */
 const BUF_ALLOC: u32 = 64 << 10;
 /* Linux posts receive buffers of a header and 4 KiB. */
 const RX_PAYLOAD_MAX: usize = 4096;
+
+/* How often Hearth looks at the object file. */
+const WATCH_INTERVAL: Duration = Duration::from_millis(500);
 
 struct Hdr {
     src_port: u32,
@@ -59,7 +64,9 @@ fn parse_hdr(pkt: &[u8]) -> Option<(Hdr, u64)> {
     Some((Hdr { src_port: u32_at(16), dst_port: u32_at(20), len: u32_at(24), type_: u16_at(28), op: u16_at(30) }, dst_cid))
 }
 
-pub struct VirtioVsock {
+/* The connection, which the device and the thread watching the object
+ * file share. */
+struct Conn {
     loader: BpfLoader,
     control: Arc<VmControl>,
     /* The guest's port, while it is connected. */
@@ -72,10 +79,53 @@ pub struct VirtioVsock {
     to_guest: VecDeque<Vec<u8>>
 }
 
+pub struct VirtioVsock {
+    conn: Arc<Mutex<Conn>>
+}
+
 impl VirtioVsock {
     pub fn new(path: &str, kernel: &str, mem: GuestMemory, control: Arc<VmControl>) -> Result<Self> {
         let loader = BpfLoader::new("vsock-bpf", path, kernel, mem)?;
-        Ok(VirtioVsock { loader, control, peer_port: None, from_guest: vec![], fwd_cnt: 0, to_guest: VecDeque::new() })
+        let conn = Arc::new(Mutex::new(Conn { loader, control, peer_port: None, from_guest: vec![], fwd_cnt: 0,
+                                              to_guest: VecDeque::new() }));
+        let (path, kernel, watched) = (path.to_string(), kernel.to_string(), conn.clone());
+        std::thread::spawn(move || watch(&path, &kernel, watched));
+        Ok(VirtioVsock { conn })
+    }
+}
+
+fn modified(path: &str) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+/* Loads the object's programs again each time it changes, once it has
+ * stopped changing, so it is written whole. */
+fn watch(path: &str, kernel: &str, conn: Arc<Mutex<Conn>>) {
+    let mut last = modified(path);
+    loop {
+        std::thread::sleep(WATCH_INTERVAL);
+        let now = modified(path);
+        if now.is_none() || now == last {
+            continue;
+        }
+        std::thread::sleep(WATCH_INTERVAL);
+        if modified(path) != now {
+            continue;
+        }
+        last = now;
+        match Program::load_all(path, kernel) {
+            Ok(programs) => conn.lock().unwrap().reload(programs),
+            Err(e) => println!("vsock-bpf: not loading {} again: {:#}.\r", path, e)
+        }
+    }
+}
+
+impl Conn {
+    fn reload(&mut self, programs: Vec<Program>) {
+        let req = self.loader.reload(programs);
+        if let Some(port) = self.peer_port {
+            self.send_request(port, req);
+        }
     }
 
     /* Queues a packet for the guest, and has the vcpu thread deliver it
@@ -98,12 +148,10 @@ impl VirtioVsock {
     }
 
     /* A request goes as its length, then itself, in pieces that fit the
-     * guest's receive buffers. None ends the exchange. */
+     * guest's receive buffers. None is nothing to ask for now: the
+     * connection stays open. */
     fn send_request(&mut self, port: u32, req: Option<Vec<u8>>) {
-        let Some(req) = req else {
-            self.send(port, OP_SHUTDOWN, SHUTDOWN_BOTH, &[]);
-            return;
-        };
+        let Some(req) = req else { return };
         let mut msg = (req.len() as u32).to_le_bytes().to_vec();
         msg.extend(req);
         for piece in msg.chunks(RX_PAYLOAD_MAX) {
@@ -194,17 +242,18 @@ impl VirtioDevice for VirtioVsock {
 
     fn can_process(&self, queue: u32) -> bool {
         match queue {
-            QUEUE_RX => !self.to_guest.is_empty(),
+            QUEUE_RX => !self.conn.lock().unwrap().to_guest.is_empty(),
             QUEUE_TX => true,
             _ => false
         }
     }
 
     fn process(&mut self, queue: u32, chain: &mut DescChain) -> Result<u32, GuestError> {
+        let mut conn = self.conn.lock().unwrap();
         match queue {
-            QUEUE_TX => self.handle_tx(&chain.read_buf.clone()).map(|_| 0),
+            QUEUE_TX => conn.handle_tx(&chain.read_buf).map(|_| 0),
             QUEUE_RX => {
-                let pkt = self.to_guest.pop_front().unwrap();
+                let pkt = conn.to_guest.pop_front().unwrap();
                 let mut copied = 0;
                 for buf in chain.write_buf.iter_mut() {
                     let len = buf.len().min(pkt.len() - copied);

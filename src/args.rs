@@ -77,7 +77,8 @@ pub struct Args {
 
     /// Send the --bpf object over virtio-vsock instead of virtio-bpf, to
     /// the guest kernel's vsock BPF loader (CONFIG_VSOCK_BPF_LOADER), which
-    /// connects to the host's port 191 at boot
+    /// connects to the host's port 191 at boot. When the object changes,
+    /// its programs are loaded again in place of the ones running
     #[arg(long)]
     bpf_vsock: bool,
 
