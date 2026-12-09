@@ -3,18 +3,18 @@ use object::{ Object, ObjectSection };
 use crate::{ VirtioDevice, DescChain, GuestError, GuestMemory, gpa_to_host, read_guest_ptr, write_guest_ptr, read_file, PAGE_SIZE };
 use std::sync::atomic::{ fence, Ordering };
 
-/* virtio-bpf, a proof of concept: Hearth loads one BPF program into the
- * guest's kernel, through the guest's virtio-bpf driver, and prints what
- * the program writes to its ring buffer, which it reads straight from
- * guest memory: tracing the guest from the host. The program runs at a
- * tracepoint (tp_btf), or as a kernel function is called (fentry) or
- * returns (fexit).
+/* virtio-bpf, a proof of concept: Hearth loads the BPF programs of an
+ * object file into the guest's kernel, through the guest's virtio-bpf
+ * driver, and prints what they write to their ring buffer, which it
+ * reads straight from guest memory: tracing the guest from the host.
+ * Each program runs at a tracepoint (tp_btf), or as a kernel function
+ * is called (fentry) or returns (fexit).
  *
  * The device asks, the driver answers: the driver keeps one chain on the
  * queue, its reply to the last request and room for the next. The
- * requests, in order: create the ring buffer, load the program, attach
- * it, and give the ring buffer's pages. The format is
- * the driver's include/uapi/linux/virtio_bpf.h. */
+ * requests, in order: create the ring buffer, load and attach each
+ * program, and give the ring buffer's pages. The format is the driver's
+ * include/uapi/linux/virtio_bpf.h. */
 
 /* Not assigned by the virtio specification. */
 const VIRTIO_ID_BPF: u32 = 0xbf;
@@ -53,9 +53,9 @@ const SECTIONS: [(&str, u32, usize, &str); 3] = [
     ("fexit/", BPF_TRACE_FEXIT, BTF_KIND_FUNC, "")
 ];
 
-/* The program from a clang -target bpf object: the instructions of its
- * one section from SECTIONS, where they refer to the ring buffer, and
- * the BTF type in the guest kernel that the program attaches to. */
+/* A program from a clang -target bpf object: the instructions of a
+ * section from SECTIONS, where they refer to the ring buffer, and the
+ * BTF type in the guest kernel that the program attaches to. */
 struct Program {
     section: String,
     attach_type: u32,
@@ -65,21 +65,26 @@ struct Program {
 }
 
 impl Program {
-    fn load(path: &str, kernel: &str) -> Result<Self> {
+    /* Every program in the object, one per section from SECTIONS. */
+    fn load_all(path: &str, kernel: &str) -> Result<Vec<Self>> {
         let data = read_file(path)?;
         let elf = object::File::parse(&*data).with_context(|| format!("{} is not an ELF object", path))?;
-        let (section, (prefix, attach_type, kind, type_prefix)) = elf.sections()
-            .find_map(|s| {
-                let name = s.name().ok()?;
-                SECTIONS.iter().find(|(prefix, ..)| name.starts_with(prefix)).map(|sec| (s, *sec))
-            })
-            .ok_or(anyhow!("{} has no tp_btf/TRACEPOINT, fentry/FUNCTION or fexit/FUNCTION section", path))?;
-        let name = section.name()?;
-        /* The program has one map, the ring buffer, so every relocation
-         * is a reference to it: a 64-bit load of its address. */
-        let map_refs = section.relocations().map(|(offset, _)| offset as usize).collect();
-        let btf_id = btf_id(kernel, kind, &format!("{}{}", type_prefix, &name[prefix.len()..]))?;
-        Ok(Program { section: name.to_string(), attach_type, btf_id, insns: section.data()?.to_vec(), map_refs })
+        let mut programs = vec![];
+        for section in elf.sections() {
+            let name = section.name()?;
+            let Some(&(prefix, attach_type, kind, type_prefix)) =
+                SECTIONS.iter().find(|(prefix, ..)| name.starts_with(prefix)) else { continue };
+            /* The programs have one map, the ring buffer, so every
+             * relocation is a reference to it: a 64-bit load of its
+             * address. */
+            let map_refs = section.relocations().map(|(offset, _)| offset as usize).collect();
+            let btf_id = btf_id(kernel, kind, &format!("{}{}", type_prefix, &name[prefix.len()..]))?;
+            programs.push(Program { section: name.to_string(), attach_type, btf_id, insns: section.data()?.to_vec(), map_refs });
+        }
+        if programs.is_empty() {
+            bail!("{} has no tp_btf/TRACEPOINT, fentry/FUNCTION or fexit/FUNCTION section", path);
+        }
+        Ok(programs)
     }
 
     /* The instructions, with the map references pointing to map_fd. */
@@ -96,21 +101,35 @@ impl Program {
 
 /* The requests, one after another, whichever way they reach the guest:
  * the virtio-bpf device here, or a vsock connection (vsock.rs). */
+/* What the guest is answering. */
+#[derive(Clone, Copy)]
+enum Step {
+    Start,
+    CreateMap,
+    Load(usize),
+    Attach(usize),
+    MapRingBuffer,
+    Done
+}
+
 pub struct BpfLoader {
     /* For messages: the transport, e.g. "virtio-bpf". */
     name: &'static str,
     mem: GuestMemory,
-    program: Program,
-    /* How many requests the guest has answered. */
-    step: u32,
-    map_fd: u32
+    programs: Vec<Program>,
+    step: Step,
+    map_fd: u32,
+    /* The fds of each program, and of its link, as the guest gave them. */
+    fds: Vec<(u32, u32)>
 }
 
 impl BpfLoader {
     pub fn new(name: &'static str, path: &str, kernel: &str, mem: GuestMemory) -> Result<Self> {
-        let program = Program::load(path, kernel)?;
-        println!("{}: {} for {} (BTF type {}).\r", name, path, program.section, program.btf_id);
-        Ok(BpfLoader { name, mem, program, step: 0, map_fd: 0 })
+        let programs = Program::load_all(path, kernel)?;
+        for program in &programs {
+            println!("{}: {} for {} (BTF type {}).\r", name, path, program.section, program.btf_id);
+        }
+        Ok(BpfLoader { name, mem, programs, step: Step::Start, map_fd: 0, fds: vec![] })
     }
 
     /* The first request, which answers nothing. */
@@ -129,38 +148,65 @@ impl BpfLoader {
         Ok(self.next_request(ret, words.collect()))
     }
 
-    /* The next request, given the driver's reply to the last: what bpf()
+    /* What a step does, for messages. */
+    fn describe(&self, step: Step) -> String {
+        match step {
+            Step::CreateMap => "Creating the ring buffer".into(),
+            Step::Load(i) => format!("Loading {}", self.programs[i].section),
+            Step::Attach(i) => format!("Attaching {}", self.programs[i].section),
+            Step::MapRingBuffer => "Mapping the ring buffer".into(),
+            Step::Start | Step::Done => String::new()
+        }
+    }
+
+    fn load(&self, i: usize) -> Vec<u8> {
+        let program = &self.programs[i];
+        let insns = program.insns(self.map_fd);
+        let attr = attr(&[(0, BPF_PROG_TYPE_TRACING), (4, insns.len() as u32 / 8),
+                          (68, program.attach_type), (108, program.btf_id)]);
+        /* The license: GPL lets the program call any helper. */
+        bpf(BPF_PROG_LOAD, &attr, &[(8, &insns), (16, b"GPL\0")])
+    }
+
+    /* The next request, given the guest's reply to the last: what bpf()
      * returned, then any addresses. None when there is nothing more. */
     fn next_request(&mut self, ret: i64, addrs: Vec<u64>) -> Option<Vec<u8>> {
-        const STEPS: [&str; 4] = ["Creating the ring buffer", "Loading the program",
-                                  "Attaching the program", "Mapping the ring buffer"];
-        if self.step > 0 && ret < 0 {
+        if ret < 0 && !matches!(self.step, Step::Start) {
             let err = std::io::Error::from_raw_os_error(-ret as i32);
-            println!("{}: {} failed: {}.\r", self.name, STEPS[self.step as usize - 1], err);
+            println!("{}: {} failed: {}.\r", self.name, self.describe(self.step), err);
+            self.step = Step::Done;
             return None;
         }
-        self.step += 1;
-        match self.step {
-            1 => Some(bpf(BPF_MAP_CREATE, &attr(&[(0, BPF_MAP_TYPE_RINGBUF), (12, RINGBUF_SIZE)]), &[])),
-            2 => {
+        let (step, req) = match self.step {
+            Step::Start => (Step::CreateMap,
+                            bpf(BPF_MAP_CREATE, &attr(&[(0, BPF_MAP_TYPE_RINGBUF), (12, RINGBUF_SIZE)]), &[])),
+            Step::CreateMap => {
                 self.map_fd = ret as u32;
-                let insns = self.program.insns(self.map_fd);
-                let attr = attr(&[(0, BPF_PROG_TYPE_TRACING), (4, insns.len() as u32 / 8),
-                                  (68, self.program.attach_type), (108, self.program.btf_id)]);
-                /* The license: GPL lets the program call any helper. */
-                Some(bpf(BPF_PROG_LOAD, &attr, &[(8, &insns), (16, b"GPL\0")]))
+                (Step::Load(0), self.load(0))
             }
             /* No name: the program was loaded for what it attaches to. */
-            3 => Some(bpf(BPF_RAW_TRACEPOINT_OPEN, &attr(&[(8, ret as u32)]), &[])),
-            4 => Some(request(OP_RINGBUF, self.map_fd, &[], &[])),
-            5 => {
-                println!("{}: attached; printing what the program writes.\r", self.name);
+            Step::Load(i) => {
+                self.fds.push((ret as u32, 0));
+                (Step::Attach(i), bpf(BPF_RAW_TRACEPOINT_OPEN, &attr(&[(8, ret as u32)]), &[]))
+            }
+            Step::Attach(i) => {
+                self.fds[i].1 = ret as u32;
+                match i + 1 < self.programs.len() {
+                    true => (Step::Load(i + 1), self.load(i + 1)),
+                    false => (Step::MapRingBuffer, request(OP_RINGBUF, self.map_fd, &[], &[]))
+                }
+            }
+            Step::MapRingBuffer => {
+                println!("{}: {} attached; printing what they write.\r", self.name, self.programs.len());
                 let (name, mem) = (self.name, self.mem.clone());
                 std::thread::spawn(move || read_ring_buffer(name, mem, addrs));
-                None
+                self.step = Step::Done;
+                return None;
             }
-            _ => None
-        }
+            Step::Done => return None
+        };
+        self.step = step;
+        Some(req)
     }
 }
 

@@ -67,9 +67,10 @@ pub struct Args {
     #[arg(long)]
     balloon: bool,
 
-    /// Load this BPF object into the guest kernel through a virtio-bpf
-    /// device, and print what it writes to its ring buffer: an
-    /// experiment. The program's section is tp_btf/TRACEPOINT. The guest
+    /// Load the programs of this BPF object into the guest kernel through
+    /// a virtio-bpf device, and print what they write to their ring
+    /// buffer: an experiment. Each program's section is
+    /// tp_btf/TRACEPOINT, fentry/FUNCTION or fexit/FUNCTION. The guest
     /// kernel, a --linux vmlinux, needs CONFIG_VIRTIO_BPF and BTF (x86 only)
     #[arg(long, value_name = "OBJECT")]
     bpf: Option<String>,
