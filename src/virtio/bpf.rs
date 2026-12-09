@@ -6,12 +6,14 @@ use std::sync::atomic::{ fence, Ordering };
 /* virtio-bpf, a proof of concept: Hearth loads one BPF program into the
  * guest's kernel, through the guest's virtio-bpf driver, and prints what
  * the program writes to its ring buffer, which it reads straight from
- * guest memory: tracing the guest from the host.
+ * guest memory: tracing the guest from the host. The program runs at a
+ * tracepoint (tp_btf), or as a kernel function is called (fentry) or
+ * returns (fexit).
  *
  * The device asks, the driver answers: the driver keeps one chain on the
  * queue, its reply to the last request and room for the next. The
  * requests, in order: create the ring buffer, load the program, attach
- * it to its tracepoint, and give the ring buffer's pages. The format is
+ * it, and give the ring buffer's pages. The format is
  * the driver's include/uapi/linux/virtio_bpf.h. */
 
 /* Not assigned by the virtio specification. */
@@ -27,6 +29,8 @@ const BPF_RAW_TRACEPOINT_OPEN: u32 = 17;
 const BPF_MAP_TYPE_RINGBUF: u32 = 27;
 const BPF_PROG_TYPE_TRACING: u32 = 26;
 const BPF_TRACE_RAW_TP: u32 = 23;
+const BPF_TRACE_FENTRY: u32 = 24;
+const BPF_TRACE_FEXIT: u32 = 25;
 const BPF_PSEUDO_MAP_FD: u8 = 1;
 const BPF_RINGBUF_BUSY_BIT: u32 = 1 << 31;
 const BPF_RINGBUF_DISCARD_BIT: u32 = 1 << 30;
@@ -35,12 +39,26 @@ const BPF_RINGBUF_HDR_SZ: u64 = 8;
 const RINGBUF_SIZE: u32 = 64 << 10;
 const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
+/* BTF kinds, from include/uapi/linux/btf.h. */
+const BTF_KIND_TYPEDEF: usize = 8;
+const BTF_KIND_FUNC: usize = 12;
+
+/* The sections a program can be in, as libbpf names them: the prefix,
+ * how the program attaches, and the BTF type it attaches to, by kind
+ * and by a prefix to its name. The kernel describes each tracepoint
+ * with a typedef, and each function with a FUNC. */
+const SECTIONS: [(&str, u32, usize, &str); 3] = [
+    ("tp_btf/", BPF_TRACE_RAW_TP, BTF_KIND_TYPEDEF, "btf_trace_"),
+    ("fentry/", BPF_TRACE_FENTRY, BTF_KIND_FUNC, ""),
+    ("fexit/", BPF_TRACE_FEXIT, BTF_KIND_FUNC, "")
+];
+
 /* The program from a clang -target bpf object: the instructions of its
- * one tp_btf/TRACEPOINT section, where they refer to the ring buffer,
- * and the tracepoint's BTF type in the guest kernel, which is what the
- * program is attached to. */
+ * one section from SECTIONS, where they refer to the ring buffer, and
+ * the BTF type in the guest kernel that the program attaches to. */
 struct Program {
-    tracepoint: String,
+    section: String,
+    attach_type: u32,
     btf_id: u32,
     insns: Vec<u8>,
     map_refs: Vec<usize>
@@ -50,16 +68,18 @@ impl Program {
     fn load(path: &str, kernel: &str) -> Result<Self> {
         let data = read_file(path)?;
         let elf = object::File::parse(&*data).with_context(|| format!("{} is not an ELF object", path))?;
-        let section = elf.sections()
-            .find(|s| s.name().is_ok_and(|n| n.starts_with("tp_btf/")))
-            .ok_or(anyhow!("{} has no tp_btf/TRACEPOINT section", path))?;
-        let tracepoint = section.name()?["tp_btf/".len()..].to_string();
+        let (section, (prefix, attach_type, kind, type_prefix)) = elf.sections()
+            .find_map(|s| {
+                let name = s.name().ok()?;
+                SECTIONS.iter().find(|(prefix, ..)| name.starts_with(prefix)).map(|sec| (s, *sec))
+            })
+            .ok_or(anyhow!("{} has no tp_btf/TRACEPOINT, fentry/FUNCTION or fexit/FUNCTION section", path))?;
+        let name = section.name()?;
         /* The program has one map, the ring buffer, so every relocation
          * is a reference to it: a 64-bit load of its address. */
         let map_refs = section.relocations().map(|(offset, _)| offset as usize).collect();
-        /* The kernel describes each tracepoint with a typedef of this name. */
-        let btf_id = btf_typedef_id(kernel, &format!("btf_trace_{}", tracepoint))?;
-        Ok(Program { tracepoint, btf_id, insns: section.data()?.to_vec(), map_refs })
+        let btf_id = btf_id(kernel, kind, &format!("{}{}", type_prefix, &name[prefix.len()..]))?;
+        Ok(Program { section: name.to_string(), attach_type, btf_id, insns: section.data()?.to_vec(), map_refs })
     }
 
     /* The instructions, with the map references pointing to map_fd. */
@@ -85,7 +105,7 @@ pub struct VirtioBpf {
 impl VirtioBpf {
     pub fn new(path: &str, kernel: &str, mem: GuestMemory) -> Result<Self> {
         let program = Program::load(path, kernel)?;
-        println!("virtio-bpf: {} for tracepoint {} (BTF type {}).\r", path, program.tracepoint, program.btf_id);
+        println!("virtio-bpf: {} for {} (BTF type {}).\r", path, program.section, program.btf_id);
         Ok(VirtioBpf { mem, program, step: 0, map_fd: 0 })
     }
 
@@ -106,11 +126,11 @@ impl VirtioBpf {
                 self.map_fd = ret as u32;
                 let insns = self.program.insns(self.map_fd);
                 let attr = attr(&[(0, BPF_PROG_TYPE_TRACING), (4, insns.len() as u32 / 8),
-                                  (68, BPF_TRACE_RAW_TP), (108, self.program.btf_id)]);
+                                  (68, self.program.attach_type), (108, self.program.btf_id)]);
                 /* The license: GPL lets the program call any helper. */
                 Some(bpf(BPF_PROG_LOAD, &attr, &[(8, &insns), (16, b"GPL\0")]))
             }
-            /* No name: the program was loaded for its tracepoint. */
+            /* No name: the program was loaded for what it attaches to. */
             3 => Some(bpf(BPF_RAW_TRACEPOINT_OPEN, &attr(&[(8, ret as u32)]), &[])),
             4 => Some(request(OP_RINGBUF, self.map_fd, &[], &[])),
             5 => {
@@ -138,11 +158,11 @@ fn bpf(cmd: u32, attr: &[u8], bufs: &[(u32, &[u8])]) -> Vec<u8> {
     request(OP_BPF, cmd, attr, bufs)
 }
 
-/* The ID of the typedef named name in the kernel ELF's BTF, its .BTF
- * section. That is a header, then the types, numbered from 1: each a
+/* The ID of the type of this kind and name in the kernel ELF's BTF, its
+ * .BTF section. That is a header, then the types, numbered from 1: each a
  * struct btf_type of 12 bytes (name, info, size or type), followed by
  * as many bytes as its kind takes. */
-fn btf_typedef_id(kernel: &str, name: &str) -> Result<u32> {
+fn btf_id(kernel: &str, wanted_kind: usize, name: &str) -> Result<u32> {
     /* For each kind, the bytes after its struct btf_type: one part of
      * a fixed size, and one per element, vlen of them; as the kernel's
      * struct btf_layout describes them, in include/uapi/linux/btf.h. */
@@ -171,7 +191,6 @@ fn btf_typedef_id(kernel: &str, name: &str) -> Result<u32> {
         (0, 4),  /* LOC_PROTO: a type ID each */
         (0, 12)  /* LOCSEC: struct btf_loc each */
     ];
-    const BTF_KIND_TYPEDEF: usize = 8;
 
     let data = read_file(kernel)?;
     let elf = object::File::parse(&*data).with_context(|| format!("{} is not an ELF", kernel))?;
@@ -192,14 +211,14 @@ fn btf_typedef_id(kernel: &str, name: &str) -> Result<u32> {
          * between them zero, so the wider fields read older BTF too. */
         let (kind, vlen) = ((info >> 24 & 0x7f) as usize, (info & 0xff_ffff) as usize);
         let type_name = btf.get(strings + name_off..).unwrap_or(&[]);
-        if kind == BTF_KIND_TYPEDEF && type_name.starts_with(wanted.as_bytes()) {
+        if kind == wanted_kind && type_name.starts_with(wanted.as_bytes()) {
             return Ok(id);
         }
         let (fixed, per_elem) = KINDS.get(kind).ok_or(anyhow!("{}: BTF kind {} is new to Hearth", kernel, kind))?;
         off += 12 + fixed + vlen * per_elem;
         id += 1;
     }
-    bail!("{}: no {} in its BTF; is there such a tracepoint?", kernel, name)
+    bail!("{}: no {} in its BTF; is there such a tracepoint or function, and not inlined?", kernel, name)
 }
 
 /* A struct virtio_bpf_req: each buffer goes after the attr, and its
