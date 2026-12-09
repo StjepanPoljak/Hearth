@@ -3,13 +3,16 @@
 # guest kernel through virtio-bpf and prints the name of each program
 # the guest runs. The guest's /init runs a few, then powers off.
 #
-# Usage: guests/virtio-bpf/run.sh KERNEL
+# Usage: guests/virtio-bpf/run.sh KERNEL [HEARTH_OPTIONS]
 #
 # KERNEL is a vmlinux from make-guest-kernel.sh, built from the Linux
 # virtio-bpf branch. Needs clang and a static busybox. HEARTH picks the
-# binary [default: target/release/hearth].
+# binary [default: target/release/hearth]. --bpf-vsock, say, loads the
+# program over vsock instead, with a kernel from the vsock-bpf branch.
 
 set -eu
+KERNEL=$1
+shift
 
 DIR=$(cd "$(dirname "$0")" && pwd)
 ROOT=$DIR/../..
@@ -32,5 +35,5 @@ INIT
 python3 -I "$ROOT/guests/nested/mkcpio.py" "$OUT/init.cpio" \
     dev/ dev/console:c:5:1 bin/ bin/busybox="$(command -v busybox)" init="$OUT/init"
 
-exec "$HEARTH" --linux "$1" --initramfs "$OUT/init.cpio" --memory 256M \
-    --append "console=ttyS0 quiet" --bpf "$OUT/exec.bpf.o"
+exec "$HEARTH" --linux "$KERNEL" --initramfs "$OUT/init.cpio" --memory 256M \
+    --append "console=ttyS0 quiet" --bpf "$OUT/exec.bpf.o" "$@"

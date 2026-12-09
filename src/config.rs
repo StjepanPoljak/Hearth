@@ -37,6 +37,8 @@ pub struct VmConfig {
     pub balloon: bool,
     /* A BPF object to load into the guest through virtio-bpf (x86 only). */
     pub bpf: Option<String>,
+    /* Sends it over virtio-vsock instead, to the guest's vsock BPF loader. */
+    pub bpf_vsock: bool,
     pub vnc: Option<String>,
     /* Written as for --serial, e.g. "pty" or "unix:/tmp/vm.sock". */
     #[serde(deserialize_with = "de_serial")]
@@ -59,6 +61,7 @@ impl Default for VmConfig {
             tap: None,
             balloon: false,
             bpf: None,
+            bpf_vsock: false,
             vnc: None,
             serial: SerialSpec::Stdio
         }
@@ -93,6 +96,9 @@ impl VmConfig {
         }
         if self.bpf.is_some() && !cfg!(target_arch = "x86_64") {
             return Err("bpf is x86 only so far".into());
+        }
+        if self.bpf_vsock && self.bpf.is_none() {
+            return Err("bpf_vsock needs bpf".into());
         }
         if self.bpf.is_some() && self.linux.is_none() {
             return Err("bpf needs linux, a vmlinux with BTF".into());

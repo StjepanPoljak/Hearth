@@ -74,6 +74,12 @@ pub struct Args {
     #[arg(long, value_name = "OBJECT")]
     bpf: Option<String>,
 
+    /// Send the --bpf object over virtio-vsock instead of virtio-bpf, to
+    /// the guest kernel's vsock BPF loader (CONFIG_VSOCK_BPF_LOADER), which
+    /// connects to the host's port 191 at boot
+    #[arg(long)]
+    bpf_vsock: bool,
+
     /// Kernel command line arguments (on x86 extra ones; on riscv64 the
     /// device tree's bootargs, unless --dtb is given; on aarch64 the DTB
     /// has them)
@@ -126,6 +132,9 @@ impl Args {
             }
         }
         set!(name, binary, linux, memory, dtb, initramfs, append, disk, tap, bpf, vnc);
+        if self.bpf_vsock {
+            config.bpf_vsock = true;
+        }
         if self.balloon {
             config.balloon = true;
         }

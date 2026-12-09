@@ -18,8 +18,11 @@ impl VM {
         if config.balloon {
             self.init_virtio_balloon(VIRTIO_BALLOON_MMIO_ADDR, VIRTIO_BALLOON_IRQ);
         }
-        if let (Some(bpf), Some(kernel)) = (&config.bpf, &config.linux) {
-            self.init_virtio_bpf(bpf, kernel, VIRTIO_BPF_MMIO_ADDR, VIRTIO_BPF_IRQ)?;
+        match (&config.bpf, &config.linux) {
+            (Some(bpf), Some(kernel)) if config.bpf_vsock =>
+                self.init_virtio_vsock_bpf(bpf, kernel, VIRTIO_BPF_MMIO_ADDR, VIRTIO_BPF_IRQ)?,
+            (Some(bpf), Some(kernel)) => self.init_virtio_bpf(bpf, kernel, VIRTIO_BPF_MMIO_ADDR, VIRTIO_BPF_IRQ)?,
+            _ => ()
         }
         Ok(())
     }

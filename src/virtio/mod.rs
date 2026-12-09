@@ -22,6 +22,7 @@ mod blk;
 mod net;
 mod balloon;
 mod bpf;
+mod vsock;
 
 pub use queue::*;
 pub use mmio::*;
@@ -29,6 +30,7 @@ pub use blk::*;
 pub use net::*;
 pub use balloon::*;
 pub use bpf::*;
+pub use vsock::*;
 
 impl VM {
     /* Without a disk the slot still answers, as an empty one: the
@@ -56,6 +58,14 @@ impl VM {
     pub fn init_virtio_bpf(&mut self, path: &str, kernel: &str, addr: u64, irq: u32) -> Result<()> {
         let bpf = VirtioMmio::new(VirtioBpf::new(path, kernel, self.guest_memory.clone())?, self.fd, irq);
         self.add_mmio_device(addr, VIRTIO_MMIO_SIZE, bpf);
+        Ok(())
+    }
+
+    /* With --bpf-vsock, in virtio-bpf's place: the program goes over a
+     * vsock connection the guest kernel makes. */
+    pub fn init_virtio_vsock_bpf(&mut self, path: &str, kernel: &str, addr: u64, irq: u32) -> Result<()> {
+        let vsock = VirtioVsock::new(path, kernel, self.guest_memory.clone(), self.control.clone())?;
+        self.add_mmio_device(addr, VIRTIO_MMIO_SIZE, VirtioMmio::new(vsock, self.fd, irq));
         Ok(())
     }
 

@@ -94,19 +94,39 @@ impl Program {
     }
 }
 
-pub struct VirtioBpf {
+/* The requests, one after another, whichever way they reach the guest:
+ * the virtio-bpf device here, or a vsock connection (vsock.rs). */
+pub struct BpfLoader {
+    /* For messages: the transport, e.g. "virtio-bpf". */
+    name: &'static str,
     mem: GuestMemory,
     program: Program,
-    /* How many requests the driver has answered. */
+    /* How many requests the guest has answered. */
     step: u32,
     map_fd: u32
 }
 
-impl VirtioBpf {
-    pub fn new(path: &str, kernel: &str, mem: GuestMemory) -> Result<Self> {
+impl BpfLoader {
+    pub fn new(name: &'static str, path: &str, kernel: &str, mem: GuestMemory) -> Result<Self> {
         let program = Program::load(path, kernel)?;
-        println!("virtio-bpf: {} for {} (BTF type {}).\r", path, program.section, program.btf_id);
-        Ok(VirtioBpf { mem, program, step: 0, map_fd: 0 })
+        println!("{}: {} for {} (BTF type {}).\r", name, path, program.section, program.btf_id);
+        Ok(BpfLoader { name, mem, program, step: 0, map_fd: 0 })
+    }
+
+    /* The first request, which answers nothing. */
+    pub fn first_request(&mut self) -> Option<Vec<u8>> {
+        self.next_request(0, vec![])
+    }
+
+    /* The next request, given the guest's reply to the last, a struct
+     * virtio_bpf_reply; None when there is nothing more. */
+    pub fn next_request_for(&mut self, reply: &[u8]) -> Result<Option<Vec<u8>>, GuestError> {
+        if reply.len() < 8 || reply.len() % 8 != 0 {
+            return Err(GuestError(format!("reply of {} bytes", reply.len())));
+        }
+        let mut words = reply.chunks(8).map(|w| u64::from_le_bytes(w.try_into().unwrap()));
+        let ret = words.next().unwrap() as i64;
+        Ok(self.next_request(ret, words.collect()))
     }
 
     /* The next request, given the driver's reply to the last: what bpf()
@@ -116,7 +136,7 @@ impl VirtioBpf {
                                   "Attaching the program", "Mapping the ring buffer"];
         if self.step > 0 && ret < 0 {
             let err = std::io::Error::from_raw_os_error(-ret as i32);
-            println!("virtio-bpf: {} failed: {}.\r", STEPS[self.step as usize - 1], err);
+            println!("{}: {} failed: {}.\r", self.name, STEPS[self.step as usize - 1], err);
             return None;
         }
         self.step += 1;
@@ -134,9 +154,9 @@ impl VirtioBpf {
             3 => Some(bpf(BPF_RAW_TRACEPOINT_OPEN, &attr(&[(8, ret as u32)]), &[])),
             4 => Some(request(OP_RINGBUF, self.map_fd, &[], &[])),
             5 => {
-                println!("virtio-bpf: attached; printing what the program writes.\r");
-                let mem = self.mem.clone();
-                std::thread::spawn(move || read_ring_buffer(mem, addrs));
+                println!("{}: attached; printing what the program writes.\r", self.name);
+                let (name, mem) = (self.name, self.mem.clone());
+                std::thread::spawn(move || read_ring_buffer(name, mem, addrs));
                 None
             }
             _ => None
@@ -244,7 +264,7 @@ fn request(op: u32, arg: u32, attr: &[u8], bufs: &[(u32, &[u8])]) -> Vec<u8> {
  * but through guest physical memory: addrs are the consumer position
  * page, the producer position page, then the data pages, which need not
  * be contiguous. Each record is printed as text. */
-fn read_ring_buffer(mem: GuestMemory, addrs: Vec<u64>) {
+fn read_ring_buffer(name: &str, mem: GuestMemory, addrs: Vec<u64>) {
     let page = PAGE_SIZE;
     let (consumer, producer, data) = (addrs[0], addrs[1], &addrs[2..]);
     let mask = data.len() as u64 * page - 1;
@@ -270,7 +290,7 @@ fn read_ring_buffer(mem: GuestMemory, addrs: Vec<u64>) {
             if len & BPF_RINGBUF_DISCARD_BIT == 0 {
                 let record: Vec<u8> = (0..size).map(|i| byte(cons + BPF_RINGBUF_HDR_SZ + i))
                     .take_while(|&b| b != 0).collect();
-                println!("virtio-bpf: {}\r", String::from_utf8_lossy(&record));
+                println!("{}: {}\r", name, String::from_utf8_lossy(&record));
             }
             cons += (BPF_RINGBUF_HDR_SZ + size + 7) & !7;
         }
@@ -278,6 +298,16 @@ fn read_ring_buffer(mem: GuestMemory, addrs: Vec<u64>) {
         fence(Ordering::Release);
         write_guest_ptr(ptr(consumer, 8), cons);
         std::thread::sleep(POLL_INTERVAL);
+    }
+}
+
+pub struct VirtioBpf {
+    loader: BpfLoader
+}
+
+impl VirtioBpf {
+    pub fn new(path: &str, kernel: &str, mem: GuestMemory) -> Result<Self> {
+        Ok(VirtioBpf { loader: BpfLoader::new("virtio-bpf", path, kernel, mem)? })
     }
 }
 
@@ -308,13 +338,7 @@ impl VirtioDevice for VirtioBpf {
     /* Reads the reply and writes the next request; returns its length,
      * 0 when there is none. */
     fn process(&mut self, _queue: u32, chain: &mut DescChain) -> Result<u32, GuestError> {
-        let reply = &chain.read_buf;
-        if reply.len() < 8 || reply.len() % 8 != 0 {
-            return Err(GuestError(format!("reply of {} bytes", reply.len())));
-        }
-        let mut words = reply.chunks(8).map(|w| u64::from_le_bytes(w.try_into().unwrap()));
-        let ret = words.next().unwrap() as i64;
-        let Some(req) = self.next_request(ret, words.collect()) else { return Ok(0) };
+        let Some(req) = self.loader.next_request_for(&chain.read_buf)? else { return Ok(0) };
 
         let Some(buf) = chain.write_buf.first_mut().filter(|buf| buf.len() >= req.len()) else {
             return Err(GuestError(format!("no room for a {}-byte request", req.len())));

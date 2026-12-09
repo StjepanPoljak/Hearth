@@ -1,0 +1,222 @@
+use anyhow::Result;
+use crate::{ VirtioDevice, DescChain, GuestError, GuestMemory, VmControl, BpfLoader };
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+/* virtio-vsock, only as much as --bpf-vsock needs: the one connection
+ * the guest kernel's vsock BPF loader makes at boot, to the host's port
+ * 191, on which Hearth sends the same requests as through virtio-bpf.
+ * Each message on it is a le32 length, then a struct vsock_bpf_req from
+ * Hearth, or a struct vsock_bpf_reply from the guest, laid out as their
+ * virtio-bpf counterparts; see the guest's include/uapi/linux/vsock_bpf.h.
+ * No host socket is behind it: Hearth itself is the host's end. The
+ * packets are include/uapi/linux/virtio_vsock.h's. */
+
+const VIRTIO_ID_VSOCK: u32 = 19;
+const QUEUE_RX: u32 = 0;
+const QUEUE_TX: u32 = 1;
+/* The event queue, 2, is for live migration: nothing goes on it. */
+
+const HOST_CID: u64 = 2;
+const GUEST_CID: u64 = 3;
+const BPF_PORT: u32 = 191;
+
+/* struct virtio_vsock_hdr, 44 bytes, packed: src_cid, dst_cid, src_port,
+ * dst_port, len, type, op, flags, buf_alloc, fwd_cnt. */
+const HDR_SIZE: usize = 44;
+const TYPE_STREAM: u16 = 1;
+const OP_REQUEST: u16 = 1;
+const OP_RESPONSE: u16 = 2;
+const OP_RST: u16 = 3;
+const OP_SHUTDOWN: u16 = 4;
+const OP_RW: u16 = 5;
+const OP_CREDIT_UPDATE: u16 = 6;
+const OP_CREDIT_REQUEST: u16 = 7;
+/* Neither side sends more. */
+const SHUTDOWN_BOTH: u32 = 3;
+
+/* What Hearth tells the guest it can take before it says it has read it:
+ * a reply is read as soon as it is whole. */
+const BUF_ALLOC: u32 = 64 << 10;
+/* Linux posts receive buffers of a header and 4 KiB. */
+const RX_PAYLOAD_MAX: usize = 4096;
+
+struct Hdr {
+    src_port: u32,
+    dst_port: u32,
+    len: u32,
+    type_: u16,
+    op: u16
+}
+
+fn parse_hdr(pkt: &[u8]) -> Option<(Hdr, u64)> {
+    let u16_at = |off: usize| u16::from_le_bytes(pkt[off..off + 2].try_into().unwrap());
+    let u32_at = |off: usize| u32::from_le_bytes(pkt[off..off + 4].try_into().unwrap());
+    if pkt.len() < HDR_SIZE {
+        return None;
+    }
+    let dst_cid = u64::from_le_bytes(pkt[8..16].try_into().unwrap());
+    Some((Hdr { src_port: u32_at(16), dst_port: u32_at(20), len: u32_at(24), type_: u16_at(28), op: u16_at(30) }, dst_cid))
+}
+
+pub struct VirtioVsock {
+    loader: BpfLoader,
+    control: Arc<VmControl>,
+    /* The guest's port, while it is connected. */
+    peer_port: Option<u32>,
+    /* What the guest sent and Hearth has not yet read whole. */
+    from_guest: Vec<u8>,
+    /* How many bytes of it Hearth has taken, for the guest's credit. */
+    fwd_cnt: u32,
+    /* Packets for the guest, waiting for its receive buffers. */
+    to_guest: VecDeque<Vec<u8>>
+}
+
+impl VirtioVsock {
+    pub fn new(path: &str, kernel: &str, mem: GuestMemory, control: Arc<VmControl>) -> Result<Self> {
+        let loader = BpfLoader::new("vsock-bpf", path, kernel, mem)?;
+        Ok(VirtioVsock { loader, control, peer_port: None, from_guest: vec![], fwd_cnt: 0, to_guest: VecDeque::new() })
+    }
+
+    /* Queues a packet for the guest, and has the vcpu thread deliver it
+     * once this notification is handled. */
+    fn send(&mut self, dst_port: u32, op: u16, flags: u32, payload: &[u8]) {
+        let mut pkt = Vec::with_capacity(HDR_SIZE + payload.len());
+        pkt.extend(HOST_CID.to_le_bytes());
+        pkt.extend(GUEST_CID.to_le_bytes());
+        pkt.extend(BPF_PORT.to_le_bytes());
+        pkt.extend(dst_port.to_le_bytes());
+        pkt.extend((payload.len() as u32).to_le_bytes());
+        pkt.extend(TYPE_STREAM.to_le_bytes());
+        pkt.extend(op.to_le_bytes());
+        pkt.extend(flags.to_le_bytes());
+        pkt.extend(BUF_ALLOC.to_le_bytes());
+        pkt.extend(self.fwd_cnt.to_le_bytes());
+        pkt.extend(payload);
+        self.to_guest.push_back(pkt);
+        self.control.kick();
+    }
+
+    /* A request goes as its length, then itself, in pieces that fit the
+     * guest's receive buffers. None ends the exchange. */
+    fn send_request(&mut self, port: u32, req: Option<Vec<u8>>) {
+        let Some(req) = req else {
+            self.send(port, OP_SHUTDOWN, SHUTDOWN_BOTH, &[]);
+            return;
+        };
+        let mut msg = (req.len() as u32).to_le_bytes().to_vec();
+        msg.extend(req);
+        for piece in msg.chunks(RX_PAYLOAD_MAX) {
+            self.send(port, OP_RW, 0, piece);
+        }
+    }
+
+    /* Takes the guest's data, and answers each whole reply in it. */
+    fn receive(&mut self, port: u32, data: &[u8]) -> Result<(), GuestError> {
+        self.fwd_cnt = self.fwd_cnt.wrapping_add(data.len() as u32);
+        self.from_guest.extend(data);
+        while self.from_guest.len() >= 4 {
+            let len = u32::from_le_bytes(self.from_guest[..4].try_into().unwrap()) as usize;
+            if self.from_guest.len() < 4 + len {
+                break;
+            }
+            let reply: Vec<u8> = self.from_guest.drain(..4 + len).skip(4).collect();
+            let req = self.loader.next_request_for(&reply)?;
+            self.send_request(port, req);
+        }
+        Ok(())
+    }
+
+    fn handle_tx(&mut self, pkt: &[u8]) -> Result<(), GuestError> {
+        let (hdr, dst_cid) = parse_hdr(pkt).ok_or(GuestError(format!("packet of {} bytes", pkt.len())))?;
+        let connected = self.peer_port == Some(hdr.src_port);
+        if dst_cid != HOST_CID || hdr.type_ != TYPE_STREAM || hdr.dst_port != BPF_PORT {
+            /* Nothing else listens. */
+            if hdr.op != OP_RST {
+                self.send(hdr.src_port, OP_RST, 0, &[]);
+            }
+            return Ok(());
+        }
+        match hdr.op {
+            OP_REQUEST if self.peer_port.is_none() => {
+                self.peer_port = Some(hdr.src_port);
+                self.send(hdr.src_port, OP_RESPONSE, 0, &[]);
+                let req = self.loader.first_request();
+                self.send_request(hdr.src_port, req);
+            }
+            OP_RW if connected => {
+                let data = pkt.get(HDR_SIZE..HDR_SIZE + hdr.len as usize)
+                    .ok_or(GuestError(format!("{} bytes of data in a packet of {}", hdr.len, pkt.len())))?;
+                self.receive(hdr.src_port, &data.to_vec())?;
+            }
+            OP_CREDIT_REQUEST if connected => self.send(hdr.src_port, OP_CREDIT_UPDATE, 0, &[]),
+            OP_CREDIT_UPDATE if connected => (),
+            /* The guest closes: the reset completes it at once. */
+            OP_SHUTDOWN if connected => {
+                self.peer_port = None;
+                self.send(hdr.src_port, OP_RST, 0, &[]);
+            }
+            OP_RST => if connected { self.peer_port = None },
+            _ => self.send(hdr.src_port, OP_RST, 0, &[])
+        }
+        Ok(())
+    }
+}
+
+impl VirtioDevice for VirtioVsock {
+    fn device_id(&self) -> u32 {
+        VIRTIO_ID_VSOCK
+    }
+
+    fn name(&self) -> &'static str {
+        "virtio-vsock"
+    }
+
+    fn features(&self, _sel: u32) -> u32 {
+        0
+    }
+
+    fn queue_num_max(&self, queue: u32) -> u32 {
+        match queue {
+            0..=2 => 64,
+            _ => 0
+        }
+    }
+
+    /* struct virtio_vsock_config: the guest's CID, a le64. */
+    fn read_config(&mut self, offset: u32, data: &mut [u8]) -> Result<()> {
+        let cid = GUEST_CID.to_le_bytes();
+        for (i, b) in data.iter_mut().enumerate() {
+            *b = cid.get(offset as usize + i).copied().unwrap_or(0);
+        }
+        Ok(())
+    }
+
+    fn can_process(&self, queue: u32) -> bool {
+        match queue {
+            QUEUE_RX => !self.to_guest.is_empty(),
+            QUEUE_TX => true,
+            _ => false
+        }
+    }
+
+    fn process(&mut self, queue: u32, chain: &mut DescChain) -> Result<u32, GuestError> {
+        match queue {
+            QUEUE_TX => self.handle_tx(&chain.read_buf.clone()).map(|_| 0),
+            QUEUE_RX => {
+                let pkt = self.to_guest.pop_front().unwrap();
+                let mut copied = 0;
+                for buf in chain.write_buf.iter_mut() {
+                    let len = buf.len().min(pkt.len() - copied);
+                    buf[..len].copy_from_slice(&pkt[copied..copied + len]);
+                    copied += len;
+                }
+                if copied < pkt.len() {
+                    return Err(GuestError(format!("a receive buffer of {} bytes, for a packet of {}", copied, pkt.len())));
+                }
+                Ok(copied as u32)
+            }
+            _ => Ok(0)
+        }
+    }
+}
