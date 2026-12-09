@@ -1,7 +1,10 @@
 use anyhow::{ anyhow, bail, Context, Result };
 use object::{ Object, ObjectSection };
 use crate::{ VirtioDevice, DescChain, GuestError, GuestMemory, gpa_to_host, read_guest_ptr, write_guest_ptr, read_file, PAGE_SIZE };
+use std::collections::VecDeque;
 use std::sync::atomic::{ fence, Ordering };
+use std::sync::mpsc::Sender;
+use serde_json::{ json, Value };
 
 /* virtio-bpf, a proof of concept: Hearth loads the BPF programs of an
  * object file into the guest's kernel, through the guest's virtio-bpf
@@ -14,8 +17,8 @@ use std::sync::atomic::{ fence, Ordering };
  * queue, its reply to the last request and room for the next. The
  * requests, in order: create the ring buffer, give its pages, and load
  * and attach each program. The format is the driver's
- * include/uapi/linux/virtio_bpf.h. Over vsock, Hearth can then load the
- * programs again, and close the ones before. */
+ * include/uapi/linux/virtio_bpf.h. Over vsock, the QMP monitor can then
+ * load, attach, detach and unload programs while the guest runs. */
 
 /* Not assigned by the virtio specification. */
 const VIRTIO_ID_BPF: u32 = 0xbf;
@@ -104,44 +107,106 @@ impl Program {
 
 /* The requests, one after another, whichever way they reach the guest:
  * the virtio-bpf device here, or a vsock connection (vsock.rs). */
-/* What the guest is answering. */
+/* What the guest's loader is asked to do: by --bpf at boot, or the QMP
+ * monitor. Programs are known by the IDs Hearth gives them. */
+pub(crate) enum Job {
+    /* Load an object's programs, and attach them, or not. */
+    Load { object: String, programs: Vec<Program>, attach: bool },
+    Attach(u32),
+    Detach(u32),
+    Unload(u32)
+}
+
+/* What a job returns, as a QMP reply would: a value, or why it failed. */
+pub(crate) type JobResult = Result<Value, String>;
+
+/* A program loaded in the guest. */
+struct Loaded {
+    id: u32,
+    object: String,
+    section: String,
+    prog_fd: u32,
+    /* While it is attached. */
+    link_fd: Option<u32>
+}
+
+/* One request to the guest, within a job. */
 #[derive(Clone, Copy)]
-enum Step {
+enum Action {
+    /* The job's program at this index. */
+    Load(usize),
+    Attach(u32),
+    Close(u32)
+}
+
+/* The job the guest is working through. */
+struct Running {
+    job: Job,
+    reply: Option<Sender<JobResult>>,
+    actions: VecDeque<Action>,
+    current: Option<Action>,
+    /* The programs it loaded, to close again if it fails. */
+    created: Vec<u32>,
+    error: Option<String>
+}
+
+/* Before any job: the ring buffer, which all the programs write to. */
+#[derive(Clone, Copy, PartialEq)]
+enum Setup {
     Start,
     CreateMap,
     MapRingBuffer,
-    Load(usize),
-    Attach(usize),
-    /* Closing the fds in BpfLoader::closing. */
-    Close,
-    /* Nothing asked: the programs run, or the first ones failed. */
-    Idle
+    Ready,
+    Failed
 }
 
 pub struct BpfLoader {
     /* For messages: the transport, e.g. "virtio-bpf". */
     name: &'static str,
     mem: GuestMemory,
-    programs: Vec<Program>,
-    step: Step,
+    setup: Setup,
     map_fd: u32,
-    /* The fds of the programs and their links, as the guest gave them. */
-    fds: Vec<u32>,
-    /* While loading programs again: the fds of the ones running. */
-    running: Option<Vec<u32>>,
-    /* What to load again once the guest has answered. */
-    pending: Option<Vec<Program>>,
-    closing: Vec<u32>
+    loaded: Vec<Loaded>,
+    next_id: u32,
+    jobs: VecDeque<(Job, Option<Sender<JobResult>>)>,
+    running: Option<Running>
 }
 
 impl BpfLoader {
-    pub fn new(name: &'static str, path: &str, kernel: &str, mem: GuestMemory) -> Result<Self> {
+    pub fn new(name: &'static str, mem: GuestMemory) -> Self {
+        BpfLoader { name, mem, setup: Setup::Start, map_fd: 0, loaded: vec![], next_id: 1,
+                    jobs: VecDeque::new(), running: None }
+    }
+
+    /* The programs of an object, as a job that loads and attaches them. */
+    pub(crate) fn load_job(&self, path: &str, kernel: &str, attach: bool) -> Result<Job> {
         let programs = Program::load_all(path, kernel)?;
         for program in &programs {
-            println!("{}: {} for {} (BTF type {}).\r", name, path, program.section, program.btf_id);
+            println!("{}: {} for {} (BTF type {}).\r", self.name, path, program.section, program.btf_id);
         }
-        Ok(BpfLoader { name, mem, programs, step: Step::Start, map_fd: 0, fds: vec![],
-                       running: None, pending: None, closing: vec![] })
+        Ok(Job::Load { object: path.to_string(), programs, attach })
+    }
+
+    /* Whether the guest's loader is there to take jobs. */
+    pub(crate) fn ready(&self) -> bool {
+        self.setup == Setup::Ready
+    }
+
+    /* Queues a job, whose result goes to reply. The request to send now,
+     * if the guest is not answering another. */
+    pub(crate) fn submit(&mut self, job: Job, reply: Option<Sender<JobResult>>) -> Option<Vec<u8>> {
+        self.jobs.push_back((job, reply));
+        match (self.setup, &self.running) {
+            (Setup::Ready, None) => self.next_job(),
+            _ => None
+        }
+    }
+
+    /* The programs loaded, for QMP's bpf-list. */
+    pub(crate) fn list(&self) -> Value {
+        Value::Array(self.loaded.iter().map(|p| json!({
+            "id": p.id, "object": p.object, "section": p.section, "attached": p.link_fd.is_some()
+        })).collect())
     }
 
     /* The first request, which answers nothing. */
@@ -160,134 +225,191 @@ impl BpfLoader {
         Ok(self.next_request(ret, words.collect()))
     }
 
-    /* Loads these programs in place of the ones running, which are closed
-     * once all of them are attached. The request to send now, if the
-     * guest is not answering another. */
-    pub(crate) fn reload(&mut self, programs: Vec<Program>) -> Option<Vec<u8>> {
-        println!("{}: loading {} programs again.\r", self.name, programs.len());
-        self.pending = Some(programs);
-        match self.step {
-            Step::Idle => self.idle(),
-            _ => None
-        }
-    }
-
-    /* What a step does, for messages. */
-    fn describe(&self, step: Step) -> String {
-        match step {
-            Step::CreateMap => "Creating the ring buffer".into(),
-            Step::MapRingBuffer => "Mapping the ring buffer".into(),
-            Step::Load(i) => format!("Loading {}", self.programs[i].section),
-            Step::Attach(i) => format!("Attaching {}", self.programs[i].section),
-            Step::Close => format!("Closing fd {}", self.closing[0]),
-            Step::Start | Step::Idle => String::new()
-        }
-    }
-
-    fn load(&self, i: usize) -> Vec<u8> {
-        let program = &self.programs[i];
-        let insns = program.insns(self.map_fd);
-        let attr = attr(&[(0, BPF_PROG_TYPE_TRACING), (4, insns.len() as u32 / 8),
-                          (68, program.attach_type), (108, program.btf_id)]);
-        /* The license: GPL lets the program call any helper. */
-        bpf(BPF_PROG_LOAD, &attr, &[(8, &insns), (16, b"GPL\0")])
-    }
-
-    /* Starts loading what is pending, or rests. */
-    fn idle(&mut self) -> Option<Vec<u8>> {
-        let Some(programs) = self.pending.take() else {
-            self.step = Step::Idle;
-            return None;
-        };
-        self.programs = programs;
-        self.running = Some(std::mem::take(&mut self.fds));
-        self.step = Step::Load(0);
-        Some(self.load(0))
-    }
-
-    /* Closes these fds, the last first, so links before programs. */
-    fn close(&mut self, fds: Vec<u32>, what: &str) -> Option<Vec<u8>> {
-        if !fds.is_empty() {
-            println!("{}: closing the {} fds of {}.\r", self.name, fds.len(), what);
-        }
-        self.closing = fds.into_iter().rev().collect();
-        match self.closing.first() {
-            Some(&fd) => {
-                self.step = Step::Close;
-                Some(request(OP_CLOSE, fd, &[], &[]))
-            }
-            None => self.idle()
-        }
-    }
-
-    /* A program failed to load or attach: the first ones stay as far as
-     * they got, but programs loaded again are closed, and the ones that
-     * ran before them run on. */
-    fn failed(&mut self) -> Option<Vec<u8>> {
-        let Some(running) = self.running.take() else {
-            self.step = Step::Idle;
-            return None;
-        };
-        println!("{}: the programs before run on.\r", self.name);
-        let new = std::mem::replace(&mut self.fds, running);
-        self.close(new, "the programs that failed")
+    fn find(&self, id: u32) -> Option<&Loaded> {
+        self.loaded.iter().find(|p| p.id == id)
     }
 
     /* The next request, given the guest's reply to the last: what bpf()
-     * returned, then any addresses. None when there is nothing more. */
+     * returned, then any addresses. */
     fn next_request(&mut self, ret: i64, addrs: Vec<u64>) -> Option<Vec<u8>> {
-        if ret < 0 && !matches!(self.step, Step::Start | Step::Idle) {
-            let err = std::io::Error::from_raw_os_error(-ret as i32);
-            println!("{}: {} failed: {}.\r", self.name, self.describe(self.step), err);
-            match self.step {
-                Step::Load(_) | Step::Attach(_) => return self.failed(),
-                Step::Close => (),
-                _ => {
-                    self.step = Step::Idle;
-                    return None;
-                }
+        let err = || std::io::Error::from_raw_os_error(-ret as i32);
+        match self.setup {
+            Setup::Start => {
+                self.setup = Setup::CreateMap;
+                return Some(bpf(BPF_MAP_CREATE, &attr(&[(0, BPF_MAP_TYPE_RINGBUF), (12, RINGBUF_SIZE)]), &[]));
             }
-        }
-        let (step, req) = match self.step {
-            Step::Start => (Step::CreateMap,
-                            bpf(BPF_MAP_CREATE, &attr(&[(0, BPF_MAP_TYPE_RINGBUF), (12, RINGBUF_SIZE)]), &[])),
-            Step::CreateMap => {
+            Setup::CreateMap | Setup::MapRingBuffer if ret < 0 => {
+                println!("{}: Creating the ring buffer failed: {}.\r", self.name, err());
+                self.setup = Setup::Failed;
+                return None;
+            }
+            Setup::CreateMap => {
                 self.map_fd = ret as u32;
-                (Step::MapRingBuffer, request(OP_RINGBUF, self.map_fd, &[], &[]))
+                self.setup = Setup::MapRingBuffer;
+                return Some(request(OP_RINGBUF, self.map_fd, &[], &[]));
             }
             /* The ring buffer outlives the programs, which all write to it. */
-            Step::MapRingBuffer => {
+            Setup::MapRingBuffer => {
                 let (name, mem) = (self.name, self.mem.clone());
                 std::thread::spawn(move || read_ring_buffer(name, mem, addrs));
-                (Step::Load(0), self.load(0))
+                self.setup = Setup::Ready;
+                return self.next_job();
             }
-            /* No name: the program was loaded for what it attaches to. */
-            Step::Load(i) => {
-                self.fds.push(ret as u32);
-                (Step::Attach(i), bpf(BPF_RAW_TRACEPOINT_OPEN, &attr(&[(8, ret as u32)]), &[]))
-            }
-            Step::Attach(i) => {
-                self.fds.push(ret as u32);
-                if i + 1 < self.programs.len() {
-                    (Step::Load(i + 1), self.load(i + 1))
-                } else {
-                    println!("{}: {} attached; printing what they write.\r", self.name, self.programs.len());
-                    let running = self.running.take().unwrap_or_default();
-                    return self.close(running, "the programs before");
+            Setup::Failed => return None,
+            Setup::Ready => ()
+        }
+        let current = self.running.as_mut()?.current.take();
+        if ret < 0 && matches!(current, Some(Action::Load(_) | Action::Attach(_))) {
+            let what = match (current, &self.running.as_ref().unwrap().job) {
+                (Some(Action::Load(i)), Job::Load { programs, .. }) => format!("Loading {}", programs[i].section),
+                (Some(Action::Attach(id)), _) =>
+                    format!("Attaching {}", self.find(id).map_or("", |p| p.section.as_str())),
+                _ => unreachable!()
+            };
+            self.running.as_mut().unwrap().error = Some(format!("{} failed: {}", what, err()));
+            self.roll_back();
+            return self.step();
+        }
+        let running = self.running.as_mut().unwrap();
+        match (current, ret < 0) {
+            (Some(Action::Load(i)), false) => {
+                let Job::Load { object, programs, attach } = &running.job else { unreachable!() };
+                let id = self.next_id;
+                self.next_id += 1;
+                self.loaded.push(Loaded { id, object: object.clone(), section: programs[i].section.clone(),
+                                          prog_fd: ret as u32, link_fd: None });
+                running.created.push(id);
+                if *attach {
+                    running.actions.push_front(Action::Attach(id));
                 }
             }
-            Step::Close => {
-                self.closing.remove(0);
-                match self.closing.first() {
-                    Some(&fd) => (Step::Close, request(OP_CLOSE, fd, &[], &[])),
-                    None => return self.idle()
+            (Some(Action::Attach(id)), false) => {
+                if let Some(p) = self.loaded.iter_mut().find(|p| p.id == id) {
+                    p.link_fd = Some(ret as u32);
                 }
             }
-            Step::Idle => return None
-        };
-        self.step = step;
-        Some(req)
+            (Some(Action::Close(fd)), true) => {
+                println!("{}: Closing fd {} failed: {}.\r", self.name, fd, err());
+            }
+            _ => ()
+        }
+        self.step()
     }
+
+    /* A job failed: the programs it loaded are closed again, and the
+     * ones loaded before it stay as they were. */
+    fn roll_back(&mut self) {
+        let running = self.running.as_mut().unwrap();
+        running.actions.clear();
+        for id in std::mem::take(&mut running.created) {
+            let i = self.loaded.iter().position(|p| p.id == id).unwrap();
+            let p = self.loaded.remove(i);
+            running.actions.extend(p.link_fd.map(Action::Close));
+            running.actions.push_back(Action::Close(p.prog_fd));
+        }
+    }
+
+    /* The running job's next request; or, when it is done, its result,
+     * and the next job's first request. */
+    fn step(&mut self) -> Option<Vec<u8>> {
+        let running = self.running.as_mut()?;
+        if let Some(action) = running.actions.pop_front() {
+            running.current = Some(action);
+            return Some(match action {
+                Action::Load(i) => {
+                    let Job::Load { programs, .. } = &running.job else { unreachable!() };
+                    load(&programs[i], self.map_fd)
+                }
+                /* No name: the program was loaded for what it attaches to. */
+                Action::Attach(id) => {
+                    let prog_fd = self.loaded.iter().find(|p| p.id == id).unwrap().prog_fd;
+                    bpf(BPF_RAW_TRACEPOINT_OPEN, &attr(&[(8, prog_fd)]), &[])
+                }
+                Action::Close(fd) => request(OP_CLOSE, fd, &[], &[])
+            });
+        }
+        let running = self.running.take().unwrap();
+        let result = match running.error {
+            Some(error) => {
+                println!("{}: {}.\r", self.name, error);
+                Err(error)
+            }
+            None => Ok(self.report(&running))
+        };
+        if let Some(reply) = running.reply {
+            let _ = reply.send(result);
+        }
+        self.next_job()
+    }
+
+    /* What a job that worked returns, and says on the console. */
+    fn report(&self, running: &Running) -> Value {
+        match &running.job {
+            Job::Load { object, attach, .. } => {
+                let programs: Vec<&Loaded> = running.created.iter().filter_map(|&id| self.find(id)).collect();
+                for p in &programs {
+                    println!("{}: program {} is {} from {}{}.\r", self.name, p.id, p.section, object,
+                             if *attach { ", attached" } else { "" });
+                }
+                Value::Array(programs.iter().map(|p| json!({
+                    "id": p.id, "section": p.section, "attached": p.link_fd.is_some()
+                })).collect())
+            }
+            Job::Attach(id) => {
+                println!("{}: program {} attached.\r", self.name, id);
+                json!({})
+            }
+            Job::Detach(id) => {
+                println!("{}: program {} detached.\r", self.name, id);
+                json!({})
+            }
+            Job::Unload(id) => {
+                println!("{}: program {} unloaded.\r", self.name, id);
+                json!({})
+            }
+        }
+    }
+
+    /* Starts the next job: its first request, or, for one that needs
+     * none or cannot be done, its result at once. */
+    fn next_job(&mut self) -> Option<Vec<u8>> {
+        let (job, reply) = self.jobs.pop_front()?;
+        let (actions, error): (Vec<Action>, Option<String>) = match &job {
+            Job::Load { programs, .. } => ((0..programs.len()).map(Action::Load).collect(), None),
+            Job::Attach(id) => match self.find(*id) {
+                None => (vec![], Some(format!("no program {}", id))),
+                Some(p) if p.link_fd.is_some() => (vec![], Some(format!("program {} is attached already", id))),
+                Some(_) => (vec![Action::Attach(*id)], None)
+            },
+            Job::Detach(id) => match self.loaded.iter_mut().find(|p| p.id == *id) {
+                None => (vec![], Some(format!("no program {}", id))),
+                Some(p) => match p.link_fd.take() {
+                    None => (vec![], Some(format!("program {} is not attached", id))),
+                    Some(fd) => (vec![Action::Close(fd)], None)
+                }
+            },
+            /* The link first, which detaches the program, then the program. */
+            Job::Unload(id) => match self.loaded.iter().position(|p| p.id == *id) {
+                None => (vec![], Some(format!("no program {}", id))),
+                Some(i) => {
+                    let p = self.loaded.remove(i);
+                    (p.link_fd.into_iter().chain([p.prog_fd]).map(Action::Close).collect(), None)
+                }
+            }
+        };
+        self.running = Some(Running { job, reply, actions: actions.into(), current: None, created: vec![], error });
+        self.step()
+    }
+}
+
+/* The request that loads a program, with its references to the ring
+ * buffer pointing to map_fd. */
+fn load(program: &Program, map_fd: u32) -> Vec<u8> {
+    let insns = program.insns(map_fd);
+    let attr = attr(&[(0, BPF_PROG_TYPE_TRACING), (4, insns.len() as u32 / 8),
+                      (68, program.attach_type), (108, program.btf_id)]);
+    /* The license: GPL lets the program call any helper. */
+    bpf(BPF_PROG_LOAD, &attr, &[(8, &insns), (16, b"GPL\0")])
 }
 
 /* A union bpf_attr with these u32 fields set, by offset, and as long as
@@ -433,7 +555,10 @@ pub struct VirtioBpf {
 
 impl VirtioBpf {
     pub fn new(path: &str, kernel: &str, mem: GuestMemory) -> Result<Self> {
-        Ok(VirtioBpf { loader: BpfLoader::new("virtio-bpf", path, kernel, mem)? })
+        let mut loader = BpfLoader::new("virtio-bpf", mem);
+        let job = loader.load_job(path, kernel, true)?;
+        loader.submit(job, None);
+        Ok(VirtioBpf { loader })
     }
 }
 

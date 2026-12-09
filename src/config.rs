@@ -37,8 +37,11 @@ pub struct VmConfig {
     pub balloon: bool,
     /* A BPF object to load into the guest through virtio-bpf (x86 only). */
     pub bpf: Option<String>,
-    /* Sends it over virtio-vsock instead, to the guest's vsock BPF loader. */
+    /* Sends it over virtio-vsock instead, to the guest's vsock BPF loader,
+     * which can then take programs from the monitor too; bpf is optional. */
     pub bpf_vsock: bool,
+    /* A QMP monitor, as unix:PATH. */
+    pub qmp: Option<String>,
     pub vnc: Option<String>,
     /* Written as for --serial, e.g. "pty" or "unix:/tmp/vm.sock". */
     #[serde(deserialize_with = "de_serial")]
@@ -62,6 +65,7 @@ impl Default for VmConfig {
             balloon: false,
             bpf: None,
             bpf_vsock: false,
+            qmp: None,
             vnc: None,
             serial: SerialSpec::Stdio
         }
@@ -97,11 +101,17 @@ impl VmConfig {
         if self.bpf.is_some() && !cfg!(target_arch = "x86_64") {
             return Err("bpf is x86 only so far".into());
         }
-        if self.bpf_vsock && self.bpf.is_none() {
-            return Err("bpf_vsock needs bpf".into());
-        }
-        if self.bpf.is_some() && self.linux.is_none() {
+        if (self.bpf.is_some() || self.bpf_vsock) && self.linux.is_none() {
             return Err("bpf needs linux, a vmlinux with BTF".into());
+        }
+        if let Some(qmp) = &self.qmp {
+            if !qmp.starts_with("unix:") {
+                return Err("qmp is unix:PATH".into());
+            }
+            /* So far, its commands are bpf_vsock's. */
+            if !self.bpf_vsock {
+                return Err("qmp needs bpf_vsock".into());
+            }
         }
         if let Some(memory) = self.memory {
             /* KVM maps guest memory in whole host pages. */

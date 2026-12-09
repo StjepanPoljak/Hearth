@@ -75,12 +75,17 @@ pub struct Args {
     #[arg(long, value_name = "OBJECT")]
     bpf: Option<String>,
 
-    /// Send the --bpf object over virtio-vsock instead of virtio-bpf, to
-    /// the guest kernel's vsock BPF loader (CONFIG_VSOCK_BPF_LOADER), which
-    /// connects to the host's port 191 at boot. When the object changes,
-    /// its programs are loaded again in place of the ones running
+    /// Give the guest kernel's vsock BPF loader (CONFIG_VSOCK_BPF_LOADER),
+    /// which connects to the host's port 191 at boot, a virtio-vsock
+    /// device, through which --bpf, if given, and --qmp load programs
     #[arg(long)]
     bpf_vsock: bool,
+
+    /// A QMP monitor on a Unix socket, for QMP clients such as qmp-shell
+    /// or socat: bpf-load, bpf-attach, bpf-detach, bpf-unload and bpf-list
+    /// manage BPF programs in the guest while it runs. Needs --bpf-vsock
+    #[arg(long, value_name = "unix:PATH")]
+    qmp: Option<String>,
 
     /// Kernel command line arguments (on x86 extra ones; on riscv64 the
     /// device tree's bootargs, unless --dtb is given; on aarch64 the DTB
@@ -133,7 +138,7 @@ impl Args {
                 })*
             }
         }
-        set!(name, binary, linux, memory, dtb, initramfs, append, disk, tap, bpf, vnc);
+        set!(name, binary, linux, memory, dtb, initramfs, append, disk, tap, bpf, vnc, qmp);
         if self.bpf_vsock {
             config.bpf_vsock = true;
         }

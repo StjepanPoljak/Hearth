@@ -61,11 +61,15 @@ impl VM {
         Ok(())
     }
 
-    /* With --bpf-vsock, in virtio-bpf's place: the program goes over a
-     * vsock connection the guest kernel makes. */
-    pub fn init_virtio_vsock_bpf(&mut self, path: &str, kernel: &str, addr: u64, irq: u32) -> Result<()> {
-        let vsock = VirtioVsock::new(path, kernel, self.guest_memory.clone(), self.control.clone())?;
+    /* With --bpf-vsock, in virtio-bpf's place: the programs go over a
+     * vsock connection the guest kernel makes, from --bpf and --qmp. */
+    pub fn init_virtio_vsock_bpf(&mut self, config: &VmConfig, kernel: &str, addr: u64, irq: u32) -> Result<()> {
+        let (vsock, bpf) = VirtioVsock::new(config.bpf.as_deref(), kernel, self.guest_memory.clone(),
+                                            self.control.clone())?;
         self.add_mmio_device(addr, VIRTIO_MMIO_SIZE, VirtioMmio::new(vsock, self.fd, irq));
+        if let Some(path) = config.qmp.as_deref().and_then(|qmp| qmp.strip_prefix("unix:")) {
+            crate::qmp::serve(path, bpf)?;
+        }
         Ok(())
     }
 

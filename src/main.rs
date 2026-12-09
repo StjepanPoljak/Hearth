@@ -40,6 +40,7 @@ mod vm;
 use vm::*;
 mod vcpu;
 use vcpu::*;
+mod qmp;
 
 use clap::Parser;
 

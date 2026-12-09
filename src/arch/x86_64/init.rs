@@ -307,7 +307,7 @@ impl VM {
         if config.balloon {
             virtio.push(VirtioSlot { addr: VIRTIO_BALLOON_MMIO_ADDR, size: VIRTIO_MMIO_SIZE as u32, gsi: VIRTIO_BALLOON_IRQ });
         }
-        if config.bpf.is_some() {
+        if config.bpf.is_some() || config.bpf_vsock {
             virtio.push(VirtioSlot { addr: VIRTIO_BPF_MMIO_ADDR, size: VIRTIO_MMIO_SIZE as u32, gsi: VIRTIO_BPF_IRQ });
         }
         let rsdp_paddr = write_acpi_tables(&mut region.allocators[acpi_alloc], config.cpus, &platform, &virtio)?;

@@ -19,8 +19,8 @@ impl VM {
             self.init_virtio_balloon(VIRTIO_BALLOON_MMIO_ADDR, VIRTIO_BALLOON_IRQ);
         }
         match (&config.bpf, &config.linux) {
-            (Some(bpf), Some(kernel)) if config.bpf_vsock =>
-                self.init_virtio_vsock_bpf(bpf, kernel, VIRTIO_BPF_MMIO_ADDR, VIRTIO_BPF_IRQ)?,
+            (_, Some(kernel)) if config.bpf_vsock =>
+                self.init_virtio_vsock_bpf(config, kernel, VIRTIO_BPF_MMIO_ADDR, VIRTIO_BPF_IRQ)?,
             (Some(bpf), Some(kernel)) => self.init_virtio_bpf(bpf, kernel, VIRTIO_BPF_MMIO_ADDR, VIRTIO_BPF_IRQ)?,
             _ => ()
         }

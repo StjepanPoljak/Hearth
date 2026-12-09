@@ -1,8 +1,9 @@
 use anyhow::Result;
-use crate::{ VirtioDevice, DescChain, GuestError, GuestMemory, VmControl, BpfLoader, Program };
+use crate::{ VirtioDevice, DescChain, GuestError, GuestMemory, VmControl, BpfLoader, Job, JobResult };
+use serde_json::Value;
 use std::collections::VecDeque;
 use std::sync::{ Arc, Mutex };
-use std::time::{ Duration, SystemTime };
+use std::time::Duration;
 
 /* virtio-vsock, only as much as --bpf-vsock needs: the one connection
  * the guest kernel's vsock BPF loader makes at boot, to the host's port
@@ -13,8 +14,8 @@ use std::time::{ Duration, SystemTime };
  * No host socket is behind it: Hearth itself is the host's end. The
  * packets are include/uapi/linux/virtio_vsock.h's.
  *
- * Hearth keeps the connection open, and when the object file changes,
- * loads its programs again in place of the ones running. */
+ * Hearth keeps the connection open, so that the QMP monitor can load,
+ * attach, detach and unload programs while the guest runs. */
 
 const VIRTIO_ID_VSOCK: u32 = 19;
 const QUEUE_RX: u32 = 0;
@@ -42,9 +43,6 @@ const OP_CREDIT_REQUEST: u16 = 7;
 const BUF_ALLOC: u32 = 64 << 10;
 /* Linux posts receive buffers of a header and 4 KiB. */
 const RX_PAYLOAD_MAX: usize = 4096;
-
-/* How often Hearth looks at the object file. */
-const WATCH_INTERVAL: Duration = Duration::from_millis(500);
 
 struct Hdr {
     src_port: u32,
@@ -83,46 +81,59 @@ pub struct VirtioVsock {
     conn: Arc<Mutex<Conn>>
 }
 
-impl VirtioVsock {
-    pub fn new(path: &str, kernel: &str, mem: GuestMemory, control: Arc<VmControl>) -> Result<Self> {
-        let loader = BpfLoader::new("vsock-bpf", path, kernel, mem)?;
-        let conn = Arc::new(Mutex::new(Conn { loader, control, peer_port: None, from_guest: vec![], fwd_cnt: 0,
-                                              to_guest: VecDeque::new() }));
-        let (path, kernel, watched) = (path.to_string(), kernel.to_string(), conn.clone());
-        std::thread::spawn(move || watch(&path, &kernel, watched));
-        Ok(VirtioVsock { conn })
+/* How long the monitor waits for the guest to do a job. */
+const JOB_TIMEOUT: Duration = Duration::from_secs(10);
+
+/* The monitor's way to the guest's loader. */
+#[derive(Clone)]
+pub struct BpfHandle {
+    conn: Arc<Mutex<Conn>>,
+    kernel: String
+}
+
+impl BpfHandle {
+    /* Has the guest do the job, and waits for its result. */
+    pub(crate) fn run(&self, job: Job) -> JobResult {
+        let (reply, result) = std::sync::mpsc::channel();
+        {
+            let mut conn = self.conn.lock().unwrap();
+            if !conn.loader.ready() {
+                return Err("the guest's vsock BPF loader has not connected".into());
+            }
+            let req = conn.loader.submit(job, Some(reply));
+            conn.send_to_peer(req);
+        }
+        result.recv_timeout(JOB_TIMEOUT).unwrap_or_else(|_| Err("the guest did not answer in time".into()))
+    }
+
+    /* Reads an object's programs: before taking the lock, as it reads the
+     * kernel's BTF. */
+    pub(crate) fn load(&self, path: &str, attach: bool) -> JobResult {
+        let job = self.conn.lock().unwrap().loader.load_job(path, &self.kernel, attach);
+        self.run(job.map_err(|e| format!("{:#}", e))?)
+    }
+
+    pub(crate) fn list(&self) -> Value {
+        self.conn.lock().unwrap().loader.list()
     }
 }
 
-fn modified(path: &str) -> Option<SystemTime> {
-    std::fs::metadata(path).and_then(|m| m.modified()).ok()
-}
-
-/* Loads the object's programs again each time it changes, once it has
- * stopped changing, so it is written whole. */
-fn watch(path: &str, kernel: &str, conn: Arc<Mutex<Conn>>) {
-    let mut last = modified(path);
-    loop {
-        std::thread::sleep(WATCH_INTERVAL);
-        let now = modified(path);
-        if now.is_none() || now == last {
-            continue;
+impl VirtioVsock {
+    /* With path, loads and attaches its programs once the guest connects. */
+    pub fn new(path: Option<&str>, kernel: &str, mem: GuestMemory, control: Arc<VmControl>) -> Result<(Self, BpfHandle)> {
+        let mut loader = BpfLoader::new("vsock-bpf", mem);
+        if let Some(path) = path {
+            let job = loader.load_job(path, kernel, true)?;
+            loader.submit(job, None);
         }
-        std::thread::sleep(WATCH_INTERVAL);
-        if modified(path) != now {
-            continue;
-        }
-        last = now;
-        match Program::load_all(path, kernel) {
-            Ok(programs) => conn.lock().unwrap().reload(programs),
-            Err(e) => println!("vsock-bpf: not loading {} again: {:#}.\r", path, e)
-        }
+        let conn = Arc::new(Mutex::new(Conn { loader, control, peer_port: None, from_guest: vec![], fwd_cnt: 0,
+                                              to_guest: VecDeque::new() }));
+        Ok((VirtioVsock { conn: conn.clone() }, BpfHandle { conn, kernel: kernel.to_string() }))
     }
 }
 
 impl Conn {
-    fn reload(&mut self, programs: Vec<Program>) {
-        let req = self.loader.reload(programs);
+    fn send_to_peer(&mut self, req: Option<Vec<u8>>) {
         if let Some(port) = self.peer_port {
             self.send_request(port, req);
         }
