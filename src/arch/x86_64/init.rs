@@ -283,6 +283,10 @@ impl VM {
          * and then the BIOS, and Hearth has neither; it has the i8042,
          * whose reset line stops it. --append can still say otherwise. */
         let mut cmdline = String::from("console=ttyS0,115200 root=/dev/vda reboot=k");
+        /* The guest's vsock BPF loader is off unless asked for. */
+        if config.bpf_vsock {
+            cmdline.push_str(" bpf_loader.enable=1");
+        }
         if let Some(append) = &config.append {
             cmdline = format!("{} {}", cmdline, append);
         }
