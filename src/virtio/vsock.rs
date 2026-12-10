@@ -145,10 +145,16 @@ impl Conn {
     /* Queues a packet for the guest, and has the vcpu thread deliver it
      * once this notification is handled. */
     fn send(&mut self, dst_port: u32, op: u16, flags: u32, payload: &[u8]) {
+        self.send_from(BPF_PORT, dst_port, op, flags, payload);
+    }
+
+    /* From another of the host's ports: the guest matches a reset to its
+     * socket by both ports. */
+    fn send_from(&mut self, src_port: u32, dst_port: u32, op: u16, flags: u32, payload: &[u8]) {
         let mut pkt = Vec::with_capacity(HDR_SIZE + payload.len());
         pkt.extend(HOST_CID.to_le_bytes());
         pkt.extend(GUEST_CID.to_le_bytes());
-        pkt.extend(BPF_PORT.to_le_bytes());
+        pkt.extend(src_port.to_le_bytes());
         pkt.extend(dst_port.to_le_bytes());
         pkt.extend((payload.len() as u32).to_le_bytes());
         pkt.extend(TYPE_STREAM.to_le_bytes());
@@ -200,7 +206,7 @@ impl Conn {
         if dst_cid != HOST_CID || hdr.type_ != TYPE_STREAM || hdr.dst_port != BPF_PORT {
             /* Nothing else listens. */
             if hdr.op != OP_RST {
-                self.send(hdr.src_port, OP_RST, 0, &[]);
+                self.send_from(hdr.dst_port, hdr.src_port, OP_RST, 0, &[]);
             }
             return Ok(());
         }
