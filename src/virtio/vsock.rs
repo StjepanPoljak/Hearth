@@ -38,8 +38,9 @@ const OP_RW: u16 = 5;
 const OP_CREDIT_UPDATE: u16 = 6;
 const OP_CREDIT_REQUEST: u16 = 7;
 
-/* What Hearth tells the guest it can take before it says it has read it:
- * a reply is read as soon as it is whole. */
+/* What Hearth tells the guest it can take before it says it has read it.
+ * Hearth takes data as it comes, and says so each time half of this has
+ * come, so that a reply longer than this does not wait for credit. */
 const BUF_ALLOC: u32 = 64 << 10;
 /* Linux posts receive buffers of a header and 4 KiB. */
 const RX_PAYLOAD_MAX: usize = 4096;
@@ -71,8 +72,10 @@ struct Conn {
     peer_port: Option<u32>,
     /* What the guest sent and Hearth has not yet read whole. */
     from_guest: Vec<u8>,
-    /* How many bytes of it Hearth has taken, for the guest's credit. */
+    /* How many bytes of it Hearth has taken, for the guest's credit, and
+     * how many the guest was last told of. */
     fwd_cnt: u32,
+    fwd_cnt_sent: u32,
     /* Packets for the guest, waiting for its receive buffers. */
     to_guest: VecDeque<Vec<u8>>
 }
@@ -127,7 +130,7 @@ impl VirtioVsock {
             loader.submit(job, None);
         }
         let conn = Arc::new(Mutex::new(Conn { loader, control, peer_port: None, from_guest: vec![], fwd_cnt: 0,
-                                              to_guest: VecDeque::new() }));
+                                              fwd_cnt_sent: 0, to_guest: VecDeque::new() }));
         Ok((VirtioVsock { conn: conn.clone() }, BpfHandle { conn, kernel: kernel.to_string() }))
     }
 }
@@ -153,6 +156,7 @@ impl Conn {
         pkt.extend(flags.to_le_bytes());
         pkt.extend(BUF_ALLOC.to_le_bytes());
         pkt.extend(self.fwd_cnt.to_le_bytes());
+        self.fwd_cnt_sent = self.fwd_cnt;
         pkt.extend(payload);
         self.to_guest.push_back(pkt);
         self.control.kick();
@@ -182,6 +186,10 @@ impl Conn {
             let reply: Vec<u8> = self.from_guest.drain(..4 + len).skip(4).collect();
             let req = self.loader.next_request_for(&reply)?;
             self.send_request(port, req);
+        }
+        /* The guest stops sending when it runs out of credit. */
+        if self.fwd_cnt.wrapping_sub(self.fwd_cnt_sent) >= BUF_ALLOC / 2 {
+            self.send(port, OP_CREDIT_UPDATE, 0, &[]);
         }
         Ok(())
     }
