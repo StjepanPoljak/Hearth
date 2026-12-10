@@ -26,7 +26,8 @@ const OP_BPF: u32 = 1;
 const OP_RINGBUF: u32 = 2;
 /* Over vsock only, include/uapi/linux/vsock_bpf.h. */
 const OP_CLOSE: u32 = 3;
-const MAX_BUFS: usize = 4;
+/* virtio-bpf's request has room for this many buffers, always. */
+const VIRTIO_MAX_BUFS: usize = 4;
 
 /* From the bpf() ABI, include/uapi/linux/bpf.h. */
 const BPF_MAP_CREATE: u32 = 0;
@@ -489,23 +490,37 @@ fn btf_id(kernel: &str, wanted_kind: usize, name: &str) -> Result<u32> {
     bail!("{}: no {} in its BTF; is there such a tracepoint or function, and not inlined?", kernel, name)
 }
 
-/* A struct virtio_bpf_req: each buffer goes after the attr, and its
- * address into the attr at the offset given with it. */
+/* A struct vsock_bpf_req: the buffers' offsets and lengths, the attr,
+ * then the buffers, each of whose address goes into the attr at the
+ * offset given with it. */
 fn request(op: u32, arg: u32, attr: &[u8], bufs: &[(u32, &[u8])]) -> Vec<u8> {
     let mut req = vec![];
     for val in [op, arg, attr.len() as u32, bufs.len() as u32] {
         req.extend(val.to_le_bytes());
     }
-    for i in 0..MAX_BUFS {
-        let (off, len) = bufs.get(i).map_or((0, 0), |(off, buf)| (*off, buf.len() as u32));
+    for (off, buf) in bufs {
         req.extend(off.to_le_bytes());
-        req.extend(len.to_le_bytes());
+        req.extend((buf.len() as u32).to_le_bytes());
     }
     req.extend(attr);
     for (_, buf) in bufs {
         req.extend(*buf);
     }
     req
+}
+
+/* The same as a struct virtio_bpf_req, which has room for
+ * VIRTIO_MAX_BUFS buffers whatever their number. */
+fn virtio_request(req: Vec<u8>) -> Result<Vec<u8>, GuestError> {
+    let nr_bufs = u32::from_le_bytes(req[12..16].try_into().unwrap()) as usize;
+    if nr_bufs > VIRTIO_MAX_BUFS {
+        return Err(GuestError(format!("{} buffers for virtio-bpf, which takes {}", nr_bufs, VIRTIO_MAX_BUFS)));
+    }
+    let descs = 16 + nr_bufs * 8;
+    let mut out = req[..descs].to_vec();
+    out.resize(16 + VIRTIO_MAX_BUFS * 8, 0);
+    out.extend(&req[descs..]);
+    Ok(out)
 }
 
 /* Reads the guest's BPF ring buffer as libbpf's ring_buffer__poll() does,
@@ -590,6 +605,7 @@ impl VirtioDevice for VirtioBpf {
      * 0 when there is none. */
     fn process(&mut self, _queue: u32, chain: &mut DescChain) -> Result<u32, GuestError> {
         let Some(req) = self.loader.next_request_for(&chain.read_buf)? else { return Ok(0) };
+        let req = virtio_request(req)?;
 
         let Some(buf) = chain.write_buf.first_mut().filter(|buf| buf.len() >= req.len()) else {
             return Err(GuestError(format!("no room for a {}-byte request", req.len())));
